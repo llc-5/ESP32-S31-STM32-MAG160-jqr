@@ -61,7 +61,7 @@ select,input{background:#21262d;color:var(--fg);border:1px solid var(--bd);borde
       </select>
       <button id="connect">连接</button>
       <button id="disconnect">断开</button>
-      <span id="wsUrl" class="small">ws://<ESP32_IP>:81/ws</span>
+      <input id="wsUrl" class="small" style="min-width:190px" placeholder="自动推导" spellcheck="false">
       <button id="clearLog" style="float:right">清日志</button>
     </div>
     <div id="log"></div>
@@ -148,8 +148,25 @@ function send(o){
 }
 
 /* ---- WiFi WebSocket ---- */
+/* 从当前页面地址推导 ws 地址：同主机同端口，路径 /ws。
+ * 这样无论 IP 是 192.168.1.104 还是别的，都不用改代码。 */
+function deriveWsUrl(){
+  const manual = $('wsUrl').value.trim();
+  if (manual) return manual;
+  if (location.protocol === 'http:' || location.protocol === 'https:') {
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    return proto + '//' + location.host + '/ws';
+  }
+  return '';
+}
+
 function connectWS(){
-  const url=$('wsUrl').value || $('wsUrl').textContent.trim();
+  const url = deriveWsUrl();
+  if (!url) {
+    log('E','无法推导 WebSocket 地址。请从 ESP32 的网址（http://板子IP/）打开本页，或手动填写 ws://IP/ws');
+    return;
+  }
+  $('wsUrl').value = url;
   try{
     ws=new WebSocket(url);
     ws.onopen=()=>{setConn(true);log('I','WebSocket 已连接 '+url);send({cmd:'status'});};
@@ -209,7 +226,13 @@ $('disconnect').onclick=()=>{
 $('relayOn').onclick=()=>{if(send({cmd:'relay_on'}))log('I','→ 继电器闭合命令');else log('E','未连接，无法发送');};
 $('relayOff').onclick=()=>{if(send({cmd:'relay_off'}))log('I','→ 继电器断开命令');else log('E','未连接，无法发送');};
 $('clearLog').onclick=()=>{$('log').innerHTML='';};
-log('I','页面就绪：选 WiFi 或 USB 数据线后点“连接”');
+
+/* 页面加载时自动填入推导出的 ws 地址，让用户看到将要连到哪里 */
+(function initWsUrl(){
+  const auto = deriveWsUrl();
+  if (auto) { $('wsUrl').value = auto; log('I','页面就绪，WebSocket 目标：'+auto+'（选 WiFi 后点“连接”）'); }
+  else { log('I','页面就绪。若用 WiFi 模式，请手动填写 ws://板子IP/ws；若用 USB 数据线，选 WebSerial。'); }
+})();
 </script>
 </body>
 </html>
