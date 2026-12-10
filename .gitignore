@@ -1,0 +1,19 @@
+# Keil 构建产物
+Objects/
+Listings/
+DebugConfig/
+*.uvguix.*
+*.uvoptx
+build_log.txt
+
+# ESP-IDF 构建产物
+build/
+managed_components/
+sdkconfig
+sdkconfig.old
+
+# 临时
+*.bak
+*.tmp
+*.log
+.DS_Store

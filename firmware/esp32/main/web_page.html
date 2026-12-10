@@ -1,0 +1,215 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MAG160 热成像监控</title>
+<style>
+:root{--bg:#0d1117;--card:#161b22;--bd:#30363d;--fg:#e6edf3;--mut:#8b949e;--acc:#58a6ff;--hot:#ff6600;--cold:#00d9d9}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 -apple-system,"Microsoft YaHei",sans-serif;padding:16px}
+h1{font-size:18px;margin:0 0 12px}
+.row{display:flex;gap:16px;flex-wrap:wrap}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:8px;padding:12px}
+.left{flex:1 1 360px;min-width:320px}
+.right{flex:0 1 340px;min-width:280px}
+canvas{width:100%;image-rendering:pixelated;background:#000;border-radius:4px}
+.kv{display:flex;justify-content:space-between;padding:3px 0;border-bottom:1px dashed var(--bd)}
+.kv b{font-variant-numeric:tabular-nums}
+.big{font-size:22px;font-weight:700}
+.hot{color:var(--hot)} .cold{color:var(--cold)}
+button{background:#21262d;color:var(--fg);border:1px solid var(--bd);border-radius:6px;padding:8px 12px;margin:3px;cursor:pointer;font-size:13px}
+button:hover{border-color:var(--acc)}
+button.on{background:#238636;border-color:#2ea043}
+button.off{background:#6e2b2b;border-color:#8b3a3a}
+#log{height:260px;overflow:auto;font:12px/1.4 Consolas,monospace;white-space:pre-wrap}
+#log .I{color:#8b949e}#log .W{color:#d29922}#log .E{color:#f85149}
+select,input{background:#21262d;color:var(--fg);border:1px solid var(--bd);border-radius:6px;padding:6px;font-size:13px}
+.status{display:inline-block;padding:2px 8px;border-radius:10px;font-size:12px;background:#30363d}
+.status.ok{background:#238636} .status.bad{background:#6e2b2b}
+.small{color:var(--mut);font-size:12px}
+</style>
+</head>
+<body>
+<h1>MAG160 热成像监控 <span id="conn" class="status bad">未连接</span></h1>
+<div class="row">
+  <div class="card left">
+    <canvas id="cv" width="160" height="120"></canvas>
+    <div style="margin-top:8px" class="small">实时热像（铁红）· 主显示以 STM32 屏为准</div>
+  </div>
+  <div class="card right">
+    <div class="kv"><span>最高温</span><b id="tmax" class="big hot">--.- ℃</b></div>
+    <div class="kv"><span>最低温</span><b id="tmin" class="big cold">--.- ℃</b></div>
+    <div class="kv"><span>刷新帧率</span><b id="fps">-- fps</b></div>
+    <div class="kv"><span>探测器 FPA</span><b id="fpa">--</b></div>
+    <div class="kv"><span>画幅 / 方向</span><b id="res">160×120 / 0°</b></div>
+    <div class="kv"><span>链路</span><b id="link">UART 4.5Mbps</b></div>
+    <div class="kv"><span>累计帧</span><b id="frames">0</b></div>
+    <div style="margin-top:12px">
+      <button id="relayOn" class="off">闭合继电器</button>
+      <button id="relayOff" class="off">断开继电器</button>
+    </div>
+    <div class="small" style="margin-top:6px">继电器接 F103 PB5，低电平吸合</div>
+  </div>
+</div>
+<div class="row" style="margin-top:16px">
+  <div class="card" style="flex:1 1 100%">
+    <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px">
+      <select id="mode">
+        <option value="ws">WiFi（WebSocket）</option>
+        <option value="serial">USB 数据线（WebSerial）</option>
+      </select>
+      <button id="connect">连接</button>
+      <button id="disconnect">断开</button>
+      <span id="wsUrl" class="small">ws://<ESP32_IP>:81/ws</span>
+      <button id="clearLog" style="float:right">清日志</button>
+    </div>
+    <div id="log"></div>
+  </div>
+</div>
+
+<script>
+/* 铁红调色板 256 色 RGB —— 与 STM32 palette_table.h 逐项一致 */
+const PAL = [[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,8],[0,0,8],[0,0,8],[0,0,8],[0,0,8],[0,0,16],[8,0,16],[8,0,16],[8,0,16],[8,0,16],[8,0,16],[8,0,25],[8,0,25],[8,0,25],[8,0,25],[8,0,25],[8,0,25],[8,0,33],[8,0,33],[16,0,33],[16,0,33],[16,0,33],[16,0,41],[16,0,41],[16,0,41],[16,0,41],[16,0,41],[16,0,41],[16,0,49],[16,0,49],[16,0,49],[16,0,49],[25,0,49],[25,0,49],[25,0,58],[25,0,58],[25,0,58],[25,0,58],[25,0,58],[25,0,66],[25,0,66],[25,0,66],[25,0,66],[25,0,66],[25,0,66],[33,0,74],[33,0,74],[33,0,74],[33,0,74],[33,0,74],[33,0,74],[33,0,82],[33,0,82],[33,0,82],[33,0,82],[33,0,82],[33,0,90],[41,0,90],[41,0,90],[41,0,90],[41,0,90],[41,0,90],[49,0,90],[49,0,90],[49,0,90],[49,0,90],[58,4,90],[58,4,90],[58,4,90],[58,4,90],[58,4,90],[66,4,90],[66,4,90],[66,4,90],[66,8,90],[74,8,90],[74,8,90],[74,8,90],[74,8,90],[82,8,90],[82,8,90],[82,8,90],[82,8,90],[90,12,90],[90,12,90],[90,12,90],[90,12,90],[90,12,90],[99,12,90],[99,12,90],[99,12,90],[99,16,90],[107,16,90],[107,16,90],[107,16,90],[107,16,90],[115,16,90],[115,16,90],[115,16,90],[115,16,90],[123,20,90],[123,20,90],[123,20,90],[123,20,90],[123,20,90],[132,20,90],[132,20,90],[132,20,90],[132,24,90],[140,24,90],[140,24,90],[140,24,90],[140,24,90],[148,24,90],[148,24,90],[148,24,90],[148,24,90],[156,28,90],[156,28,90],[156,28,90],[156,28,90],[156,28,90],[165,28,90],[165,32,90],[165,32,82],[165,32,82],[165,32,82],[165,36,82],[173,36,82],[173,36,82],[173,36,82],[173,40,82],[173,40,74],[173,40,74],[181,40,74],[181,45,74],[181,45,74],[181,45,74],[181,49,74],[181,49,66],[181,49,66],[189,49,66],[189,53,66],[189,53,66],[189,53,66],[189,53,66],[189,57,66],[197,57,58],[197,57,58],[197,57,58],[197,61,58],[197,61,58],[197,61,58],[197,65,58],[206,65,49],[206,65,49],[206,65,49],[206,69,49],[206,69,49],[206,69,49],[214,69,49],[214,73,49],[214,73,41],[214,73,41],[214,73,41],[214,77,41],[222,77,41],[222,77,41],[222,81,41],[222,81,33],[222,81,33],[222,81,33],[222,85,33],[230,85,33],[230,85,33],[230,85,33],[230,89,33],[230,89,25],[230,89,25],[230,93,25],[230,93,25],[239,97,25],[239,101,25],[239,101,25],[239,105,25],[239,105,25],[239,109,25],[239,109,25],[239,113,25],[239,113,25],[239,117,25],[239,121,25],[239,121,25],[239,125,25],[247,125,25],[247,130,25],[247,130,25],[247,134,25],[247,134,25],[247,138,25],[247,138,25],[247,142,25],[247,146,25],[247,146,25],[247,150,25],[247,150,25],[247,154,25],[255,154,25],[255,158,25],[255,158,25],[255,162,25],[255,166,25],[255,166,25],[255,170,25],[255,170,25],[255,174,25],[255,174,25],[255,178,25],[255,178,25],[255,182,33],[255,186,41],[255,186,41],[255,190,49],[255,190,58],[255,194,66],[255,198,66],[255,198,74],[255,202,82],[255,206,90],[255,206,99],[255,210,99],[255,210,107],[255,215,115],[255,219,123],[255,219,123],[255,223,132],[255,223,140],[255,227,148],[255,231,156],[255,231,156],[255,235,165],[255,235,173],[255,239,181],[255,243,181],[255,243,189],[255,247,197],[255,251,206],[255,251,214],[255,166,0],[0,255,255]];
+
+const cv=document.getElementById('cv'), ctx=cv.getContext('2d');
+const img=ctx.createImageData(160,120);
+const $=id=>document.getElementById(id);
+let nFrames=0, relayState=false;
+
+function log(level,msg){
+  const d=document.createElement('div');
+  d.className=level;
+  const t=new Date().toLocaleTimeString('zh-CN',{hour12:false});
+  d.textContent='['+t+'] '+msg;
+  $('log').appendChild(d);
+  $('log').scrollTop=$('log').scrollHeight;
+}
+
+function renderFrame(o){
+  const w=o.w, h=o.h, data=o.data;
+  if(!data || data.length!==w*h) return;
+  cv.width=w; cv.height=h;
+  const im=ctx.createImageData(w,h);
+  for(let i=0;i<w*h;i++){
+    const c=PAL[data[i]]||[0,0,0];
+    im.data[i*4]=c[0]; im.data[i*4+1]=c[1]; im.data[i*4+2]=c[2]; im.data[i*4+3]=255;
+  }
+  ctx.putImageData(im,0,0);
+  nFrames++;
+  $('frames').textContent=nFrames;
+}
+
+function onMsg(o){
+  switch(o.evt){
+    case 'frame':
+      renderFrame(o);
+      if(o.fps!==undefined) $('fps').textContent=o.fps.toFixed(1)+' fps';
+      if(o.tmax!==undefined) $('tmax').textContent=(o.tmax/100).toFixed(1)+' ℃';
+      if(o.tmin!==undefined) $('tmin').textContent=(o.tmin/100).toFixed(1)+' ℃';
+      if(o.fpa!==undefined) $('fpa').textContent=o.fpa;
+      if(o.w!==undefined&&o.dir!==undefined) $('res').textContent=o.w+'×'+o.h+' / '+(o.dir*90)+'°';
+      break;
+    case 'status':
+      if(o.connected!==undefined) setConn(o.connected);
+      if(o.relay!==undefined){relayState=o.relay;updateRelay();}
+      log('I','状态: '+JSON.stringify(o));
+      break;
+    case 'log':
+      log(o.level||'I',o.msg||'');
+      break;
+    case 'ack':
+      log('I','继电器 ACK: '+(o.result===0?'成功':'失败'));
+      break;
+  }
+}
+
+function setConn(ok){
+  const c=$('conn');
+  c.className='status '+(ok?'ok':'bad');
+  c.textContent=ok?'已连接':'未连接';
+}
+function updateRelay(){
+  $('relayOn').className=relayState?'on':'off';
+  $('relayOff').className=relayState?'off':'on';
+}
+
+let ws=null, serialPort=null, serialReader=null, readLoop=false;
+
+function send(o){
+  const s=JSON.stringify(o)+'\n';
+  if(ws && ws.readyState===1){ ws.send(s); return true; }
+  if(serialPort && serialPort.writable){
+    const w=serialPort.writable.getWriter();
+    w.write(new TextEncoder().encode(s)).then(()=>w.releaseLock());
+    return true;
+  }
+  return false;
+}
+
+/* ---- WiFi WebSocket ---- */
+function connectWS(){
+  const url=$('wsUrl').value || $('wsUrl').textContent.trim();
+  try{
+    ws=new WebSocket(url);
+    ws.onopen=()=>{setConn(true);log('I','WebSocket 已连接 '+url);send({cmd:'status'});};
+    ws.onmessage=e=>{try{onMsg(JSON.parse(e.data));}catch(err){log('E','JSON 解析失败: '+e.data);}};
+    ws.onclose=()=>{setConn(false);log('W','WebSocket 断开');};
+    ws.onerror=()=>log('E','WebSocket 错误');
+  }catch(err){log('E','连接失败: '+err);}
+}
+
+/* ---- WebSerial（需 localhost 或 HTTPS 打开本页）---- */
+async function connectSerial(){
+  if(!navigator.serial){log('E','浏览器不支持 WebSerial；请用 Chrome/Edge 且从 localhost 或 HTTPS 打开');return;}
+  try{
+    serialPort=await navigator.serial.requestPort();
+    await serialPort.open({baudRate:921600});
+    setConn(true); log('I','WebSerial 已连接 @921600');
+    readLoop=true;
+    const decoder=new TextDecoder();
+    let buf='';
+    while(readLoop){
+      const reader=serialPort.readable.getReader();
+      serialReader=reader;
+      try{
+        while(true){
+          const {value,done}=await reader.read();
+          if(done)break;
+          buf+=decoder.decode(value,{stream:true});
+          let p;
+          while((p=buf.indexOf('\n'))>=0){
+            const line=buf.slice(0,p).trim(); buf=buf.slice(p+1);
+            if(!line)continue;
+            /* UART0 上 esp_log 文本与 JSON 行混排：只处理以 { 开头的 JSON */
+            if(line[0]!=='{'){log('I',line);continue;}
+            try{onMsg(JSON.parse(line));}catch(err){log('E','JSON 解析失败: '+line);}
+          }
+        }
+      }finally{reader.releaseLock();}
+      if(!readLoop)break;
+    }
+  }catch(err){log('E','WebSerial 连接失败: '+err);setConn(false);}
+}
+async function disconnectSerial(){
+  readLoop=false;
+  if(serialReader)try{serialReader.cancel();}catch(e){}
+  if(serialPort)try{await serialPort.close();}catch(e){}
+  serialPort=null; setConn(false); log('I','WebSerial 已断开');
+}
+
+$('connect').onclick=()=>{
+  if($('mode').value==='ws') connectWS(); else connectSerial();
+};
+$('disconnect').onclick=()=>{
+  if(ws){ws.close();ws=null;}
+  if($('mode').value==='serial') disconnectSerial();
+  setConn(false);
+};
+$('relayOn').onclick=()=>{if(send({cmd:'relay_on'}))log('I','→ 继电器闭合命令');else log('E','未连接，无法发送');};
+$('relayOff').onclick=()=>{if(send({cmd:'relay_off'}))log('I','→ 继电器断开命令');else log('E','未连接，无法发送');};
+$('clearLog').onclick=()=>{$('log').innerHTML='';};
+log('I','页面就绪：选 WiFi 或 USB 数据线后点“连接”');
+</script>
+</body>
+</html>

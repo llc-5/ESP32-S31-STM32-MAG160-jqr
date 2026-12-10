@@ -1,0 +1,12 @@
+# Keil 构建产物
+Objects/
+Listings/
+DebugConfig/
+*.uvguix.*
+*.uvoptx
+build_log.txt
+
+# 临时文件
+*.bak
+*.tmp
+*.log

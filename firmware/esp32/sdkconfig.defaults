@@ -1,0 +1,16 @@
+# thermal_preview 的大缓冲(raw/corr/ffc)放 PSRAM，官方 Core Board 带 8MB PSRAM
+CONFIG_SPIRAM=y
+
+# 关闭 picolibc 的 newlib 兼容层：
+# 该层会重复定义 cookie_io_functions_t / fopencookie，与 16.1.0 工具链自带的
+# picolibc 冲突（redefinition 编译错误）。本工程无 newlib 预编译库，关掉无影响。
+CONFIG_LIBC_PICOLIBC_NEWLIB_COMPATIBILITY=n
+
+# USB Host（MAG160Core）需要的任务栈与主机支持
+CONFIG_USB_HOST=y
+
+# HTTP 服务 + WebSocket 支持（httpd_ws_* 系列 API 受此开关控制，默认关）
+CONFIG_HTTPD_WS_SUPPORT=y
+
+# 提高主任务栈，页面帧推送 JSON 较大
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
