@@ -31,7 +31,9 @@ select,input{background:#21262d;color:var(--fg);border:1px solid var(--bd);borde
 </style>
 </head>
 <body>
-<h1>MAG160 热成像监控 <span id="conn" class="status bad">未连接</span></h1>
+<h1>MAG160 热成像监控 <span id="conn" class="status bad">未连接</span>
+  <a href="/config" style="float:right;font-size:13px;font-weight:400;color:#58a6ff;text-decoration:none;border:1px solid #30363d;border-radius:6px;padding:4px 10px">⚙ 配置网络</a>
+</h1>
 <div class="row">
   <div class="card left">
     <canvas id="cv" width="160" height="120"></canvas>
@@ -86,13 +88,25 @@ function log(level,msg){
   $('log').scrollTop=$('log').scrollHeight;
 }
 
+/* base64 字符串 → 字节数组（ESP32 发的是 base64 编码的索引图） */
+function b64decode(str){
+  const bin = atob(str);
+  const out = new Uint8Array(bin.length);
+  for (let i=0;i<bin.length;i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
 function renderFrame(o){
-  const w=o.w, h=o.h, data=o.data;
-  if(!data || data.length!==w*h) return;
-  cv.width=w; cv.height=h;
+  const w=o.w, h=o.h;
+  if(!o.data) return;
+  let idx;
+  try { idx = b64decode(o.data); }
+  catch(e){ log('E','帧数据解码失败'); return; }
+  if(idx.length !== w*h) { log('E','帧长度不符: '+idx.length+' != '+(w*h)); return; }
+  if(cv.width!==w || cv.height!==h){ cv.width=w; cv.height=h; }
   const im=ctx.createImageData(w,h);
   for(let i=0;i<w*h;i++){
-    const c=PAL[data[i]]||[0,0,0];
+    const c=PAL[idx[i]]||[0,0,0];
     im.data[i*4]=c[0]; im.data[i*4+1]=c[1]; im.data[i*4+2]=c[2]; im.data[i*4+3]=255;
   }
   ctx.putImageData(im,0,0);

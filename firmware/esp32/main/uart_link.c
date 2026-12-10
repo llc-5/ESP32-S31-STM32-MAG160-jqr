@@ -72,8 +72,17 @@ esp_err_t uart_link_init(void)
     if (!s_tx_mutex) return ESP_ERR_NO_MEM;
     s_initialized = true;
 
-    ESP_LOGI(TAG, "UART1 链路就绪: TX=IO%d RX=IO%d @ %u 8N1",
-             UART_LINK_TX_PIN, UART_LINK_RX_PIN, (unsigned)LINK_UART_BAUD);
+    /* 回读实际波特率：ESP32 分数分频可能有微小偏差，打出来便于和 STM32 对账 */
+    uint32_t actual_baud = 0;
+    if (uart_get_baudrate(UART_LINK_NUM, &actual_baud) == ESP_OK) {
+        ESP_LOGI(TAG, "UART1 链路就绪: TX=IO%d RX=IO%d 目标 %u 8N1, 实际 %u (偏差 %.2f%%)",
+                 UART_LINK_TX_PIN, UART_LINK_RX_PIN, (unsigned)LINK_UART_BAUD,
+                 (unsigned)actual_baud,
+                 LINK_UART_BAUD ? ((double)actual_baud - (double)LINK_UART_BAUD) * 100.0 / (double)LINK_UART_BAUD : 0.0);
+    } else {
+        ESP_LOGI(TAG, "UART1 链路就绪: TX=IO%d RX=IO%d @ %u 8N1",
+                 UART_LINK_TX_PIN, UART_LINK_RX_PIN, (unsigned)LINK_UART_BAUD);
+    }
     return ESP_OK;
 }
 

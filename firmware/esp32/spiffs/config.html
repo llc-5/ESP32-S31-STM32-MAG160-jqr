@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MAG160 设备配置</title>
+<style>
+:root{--bg:#0d1117;--card:#161b22;--bd:#30363d;--fg:#e6edf3;--mut:#8b949e;--acc:#58a6ff;--ok:#238636;--err:#da3633}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.6 -apple-system,"Microsoft YaHei",sans-serif;padding:20px;display:flex;justify-content:center}
+.wrap{width:100%;max-width:460px}
+h1{font-size:19px;margin:0 0 6px}
+.sub{color:var(--mut);font-size:13px;margin-bottom:18px}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:18px}
+label{display:block;font-size:13px;color:var(--mut);margin:14px 0 5px}
+label:first-of-type{margin-top:0}
+input{width:100%;background:#0d1117;color:var(--fg);border:1px solid var(--bd);border-radius:7px;padding:10px 12px;font-size:14px;font-family:inherit}
+input:focus{outline:none;border-color:var(--acc)}
+button{width:100%;margin-top:20px;background:var(--ok);color:#fff;border:none;border-radius:7px;padding:12px;font-size:15px;cursor:pointer;font-weight:600}
+button:hover{filter:brightness(1.1)}
+button:disabled{opacity:.55;cursor:default}
+.msg{margin-top:14px;padding:10px 12px;border-radius:7px;font-size:13px;display:none}
+.msg.ok{display:block;background:rgba(35,134,54,.18);border:1px solid var(--ok);color:#7ee2a8}
+.msg.err{display:block;background:rgba(218,54,51,.15);border:1px solid var(--err);color:#ff9b96}
+.tip{margin-top:16px;font-size:12px;color:var(--mut);line-height:1.7}
+code{background:#21262d;padding:1px 5px;border-radius:4px;font-size:12px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>MAG160 设备配置</h1>
+  <div class="sub">首次使用或更换网络时，在这里填写。信息保存在设备本地，不会上传。</div>
+
+  <div class="card">
+    <label for="ssid">WiFi 名称（SSID）</label>
+    <input id="ssid" autocomplete="off" placeholder="你家或公司的 WiFi 名称">
+
+    <label for="pass">WiFi 密码</label>
+    <input id="pass" type="password" autocomplete="off" placeholder="留空表示开放网络">
+
+    <label for="key">AI API Key（可选）</label>
+    <input id="key" autocomplete="off" placeholder="sk-...">
+
+    <button id="save">保存并重启</button>
+    <div id="msg" class="msg"></div>
+  </div>
+
+  <div class="tip">
+    设备重启后会自动连接上面的 WiFi。若连接成功，用设备串口日志显示的 IP 访问监控页面。<br>
+    连不上时设备会重新开启热点 <code>MAG160-Setup</code>，再打开本页面即可重新配置。
+  </div>
+</div>
+
+<script>
+const $=id=>document.getElementById(id);
+
+function show(kind,text){
+  const m=$('msg'); m.className='msg '+kind; m.textContent=text;
+}
+
+$('save').onclick=async ()=>{
+  const ssid=$('ssid').value.trim();
+  const pass=$('pass').value;
+  const key=$('key').value.trim();
+  if(!ssid){ show('err','请填写 WiFi 名称'); return; }
+
+  $('save').disabled=true;
+  try{
+    const r=await fetch('/api/config',{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({ssid,password:pass,api_key:key})
+    });
+    const t=await r.text();
+    if(r.ok){ show('ok','已保存，设备正在重启…之后会连接 ' + ssid); }
+    else { show('err','保存失败：'+t); $('save').disabled=false; }
+  }catch(e){
+    show('err','请求失败：'+e);
+    $('save').disabled=false;
+  }
+};
+</script>
+</body>
+</html>

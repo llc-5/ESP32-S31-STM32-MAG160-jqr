@@ -7,7 +7,7 @@
  *
  * 本端职责：
  *   1. USART1(PA10=RX/PA9=TX) 4.5Mbps + DMA1_Channel5 循环接收
- *      UART 没有 SPI 的 CS 包络，靠 USART1 IDLE 中断切包
+ *      总线连续不断流，靠 magic 扫描同步切包（不用 IDLE）
  *   2. 校验 magic / 行号 / 异或
  *   3. 查 s_palette 把 8bit 索引转 RGB565，160×120 原生 1:1 居中写屏
  *   4. 写 ILI9341（硬件 SPI1 @18MHz）
@@ -27,6 +27,7 @@
 
 #include <stdbool.h>
 #include <string.h>
+#include <stdio.h>
 
 #include "stm32f10x.h"
 #include "delay.h"
@@ -59,10 +60,6 @@
 #define LINK_USART_SR_IDLE     (1UL << 4)
 #define LINK_USART_SR_ORE      (1UL << 3)
 
-/* 接收缓冲：DMA 普通模式收 LINK_PKT_BYTES 字节后自动停止，
- * 主循环处理完再重新武装，DMA 不会在读取期间覆盖它。 */
-static uint8_t  s_rx[LINK_PKT_BYTES];
-
 /* 一行像素：最大 160 像素 × 2 字节（高字节在前） */
 static uint8_t  s_row[160 * 2];
 
@@ -70,13 +67,38 @@ static uint8_t  s_row[160 * 2];
 static uint8_t  s_map160[160];
 static uint8_t  s_map120[120];
 
-/* 包就绪标志 / 本包字节数（IDLE 中断里填） */
-static volatile uint8_t s_pkt_ready;    /* 1 = IDLE 已到，主循环可处理 */
-static volatile uint16_t s_pkt_len;     /* 本次实际收到字节数 */
+/* ---- 环形接收缓冲 ----
+ * ESP32 侧 uart_write_bytes 只是塞进 TX 环形缓冲就返回，不等待总线发完，
+ * 所以 UART 总线实际上连续不断流。STM32 不能靠 IDLE 切包（包间没有空闲），
+ * 必须用循环 DMA + 环形缓冲 + magic 扫描重新同步。
+ * 1024B ≈ 6 包，足以吸收抖动；主循环处理速度约 3 倍于接收速度。 */
+#define RX_RING_SIZE      1024
+static uint8_t  s_ring[RX_RING_SIZE];
+static uint16_t s_rd;                    /* 主循环读指针 */
+
+/* 扫描状态机：区分图像包（A5 5A）与命令帧（5A A5） */
+#define ST_IDLE           0
+#define ST_IMG_MAGIC2     1
+#define ST_IMG_COLLECT    2
+#define ST_CMD_MAGIC2     3
+#define ST_CMD_COLLECT    4
+static uint8_t  s_st;
+static uint8_t  s_pkt[LINK_PKT_BYTES];   /* 正在拼的包 */
+static uint8_t  s_cmd[LINK_CMD_BYTES];   /* 正在拼的命令帧 */
+static uint16_t s_cnt;
 
 /* 计数 */
-static uint16_t n_ok, n_timeout, n_magic, n_xor, n_row;
+static uint16_t n_ok, n_timeout, n_xor, n_row;
 static uint16_t n_frame;
+
+/* ---- 诊断统计（屏幕显示，用于定位"到底收没收到数据"）----
+ * RX bytes  > 0 说明物理层通了（波特率/接线大致正确），问题在协议同步；
+ * RX bytes == 0 说明一个字节都没收到，是接线、共地或波特率问题。 */
+static uint32_t s_bytes_total;   /* 从环形缓冲读出的总字节数 */
+static uint32_t s_magic_ok;      /* 命中 A5 5A 的次数 */
+static uint16_t s_xor_bad;       /* 整包异或校验失败次数 */
+static uint32_t s_pkt_ok;        /* 校验通过的包数 */
+static uint16_t s_ore_cnt;       /* USART 溢出次数 */
 
 /* 无信号检测 */
 #define NO_SIGNAL_LIMIT   8u
@@ -102,7 +124,6 @@ static void link_uart_init(void)
     GPIO_InitTypeDef gpio;
     USART_InitTypeDef uart;
     DMA_InitTypeDef   dma;
-    NVIC_InitTypeDef  nvic;
 
     /* 时钟：GPIOA(APB2 bit2) USART1(APB2 bit14) DMA1(AHB bit0) */
     RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOA | RCC_APB2Periph_USART1, ENABLE);
@@ -127,18 +148,18 @@ static void link_uart_init(void)
     uart.USART_Mode                = USART_Mode_Rx | USART_Mode_Tx;
     USART_Init(USART1, &uart);
 
-    /* DMA1_Channel5 <- USART1_DR，普通模式：收满 LINK_PKT_BYTES 即停，
-     * 主循环处理完重新武装。这样 DMA 不会在读取期间覆盖缓冲。 */
+    /* DMA1_Channel5 <- USART1_DR，循环模式 + 1024B 环形缓冲。
+     * 总线连续不断流，必须一直收；主循环按 magic 扫描切包。 */
     DMA_DeInit(DMA1_Channel5);
     dma.DMA_PeripheralBaseAddr = (uint32_t)&USART1->DR;
-    dma.DMA_MemoryBaseAddr     = (uint32_t)s_rx;
+    dma.DMA_MemoryBaseAddr     = (uint32_t)s_ring;
     dma.DMA_DIR                = DMA_DIR_PeripheralSRC;
-    dma.DMA_BufferSize         = LINK_PKT_BYTES;
+    dma.DMA_BufferSize         = RX_RING_SIZE;
     dma.DMA_PeripheralInc      = DMA_PeripheralInc_Disable;
     dma.DMA_MemoryInc          = DMA_MemoryInc_Enable;
     dma.DMA_PeripheralDataSize = DMA_PeripheralDataSize_Byte;
     dma.DMA_MemoryDataSize     = DMA_MemoryDataSize_Byte;
-    dma.DMA_Mode               = DMA_Mode_Normal;
+    dma.DMA_Mode               = DMA_Mode_Circular;
     dma.DMA_Priority           = DMA_Priority_VeryHigh;
     dma.DMA_M2M                = DMA_M2M_Disable;
     DMA_Init(DMA1_Channel5, &dma);
@@ -147,36 +168,26 @@ static void link_uart_init(void)
     /* 使能 USART1 的 RXNE 由 DMA 触发 */
     USART_DMACmd(USART1, USART_DMAReq_Rx, ENABLE);
 
-    /* IDLE 中断：一包字节流结束的判据 */
-    USART_ITConfig(USART1, USART_IT_IDLE, ENABLE);
+    /* 不开 IDLE 中断：总线不间断，IDLE 不出现；分包完全靠主循环扫 magic。 */
     USART_Cmd(USART1, ENABLE);
-
-    nvic.NVIC_IRQChannel                   = USART1_IRQn;
-    nvic.NVIC_IRQChannelPreemptionPriority = 1;
-    nvic.NVIC_IRQChannelSubPriority        = 0;
-    nvic.NVIC_IRQChannelCmd                = ENABLE;
-    NVIC_Init(&nvic);
 }
 
-/* USART1 IDLE 中断：清 IDLE 标志，记录本包收到的字节数。
- * 普通模式下 DMA 收满会自动停，这里只需告诉主循环「可以取了」。 */
-void USART1_IRQHandler(void)
+/* ===========================================================================
+ * 环形缓冲读取：取当前 DMA 写指针，返回「还没读的字节数」
+ * =========================================================================== */
+static uint16_t rx_pending(void)
 {
-    if (USART_GetITStatus(USART1, USART_IT_IDLE) != RESET) {
-        /* 读 SR 再读 DR 清 IDLE */
-        (void)USART1->SR;
-        (void)USART1->DR;
+    uint16_t wr = (uint16_t)(RX_RING_SIZE - DMA_GetCurrDataCounter(DMA1_Channel5));
+    wr &= (RX_RING_SIZE - 1);
+    return (uint16_t)((wr - s_rd) & (RX_RING_SIZE - 1));
+}
 
-        /* 已收字节数 = 总长 - 剩余计数 */
-        uint16_t remain = DMA_GetCurrDataCounter(DMA1_Channel5);
-        uint16_t got = (uint16_t)(LINK_PKT_BYTES - remain);
-        if (got > 0) {
-            s_pkt_len = got;
-            s_pkt_ready = 1;
-        }
-        /* 停 DMA，等主循环处理完再武装下一包 */
-        DMA_Cmd(DMA1_Channel5, DISABLE);
-    }
+/* 从环形缓冲取一个字节（调用前需保证 rx_pending()>0） */
+static uint8_t rx_pop(void)
+{
+    uint8_t b = s_ring[s_rd];
+    s_rd = (uint16_t)((s_rd + 1) & (RX_RING_SIZE - 1));
+    return b;
 }
 
 /* =========================================================================== */
@@ -241,12 +252,50 @@ static void show_no_signal(void)
     draw_glyph_line(168, line2, (uint8_t)(sizeof(line2) / sizeof(line2[0])));
 }
 
+/* 诊断面板：把这些数字显示出来，一眼能判断问题在哪一层
+ *   RX=0        → 一个字节都没收到：接线 / 共地 / 波特率
+ *   RX>0 但 PKT=0 → 数据在进但包不合法：同步或校验问题
+ *   ORE>0       → USART 溢出，读取跟不上
+ */
+static void show_diag(void)
+{
+    char b[40];
+
+    LCD_FillArea(0, 196, LCD_WIDTH, LCD_HEIGHT - 196, BLACK);
+
+    LCD_ShowString(4, 200, "-- UART DIAG --", WHITE, BLACK, 1);
+
+    sprintf(b, "RX   : %lu", (unsigned long)s_bytes_total);
+    LCD_ShowString(4, 222, b, s_bytes_total ? GREEN : RED, BLACK, 1);
+
+    sprintf(b, "MAGIC: %lu", (unsigned long)s_magic_ok);
+    LCD_ShowString(4, 242, b, WHITE, BLACK, 1);
+
+    sprintf(b, "XORB : %u", s_xor_bad);
+    LCD_ShowString(4, 262, b, WHITE, BLACK, 1);
+
+    sprintf(b, "PKTOK: %lu", (unsigned long)s_pkt_ok);
+    LCD_ShowString(4, 282, b, s_pkt_ok ? GREEN : WHITE, BLACK, 1);
+
+    sprintf(b, "ORE  : %u", s_ore_cnt);
+    LCD_ShowString(4, 302, b, s_ore_cnt ? RED : WHITE, BLACK, 1);
+}
+
 static void no_signal_bump(void)
 {
-    if (s_no_signal_ticks < NO_SIGNAL_LIMIT) s_no_signal_ticks++;
+    if (s_no_signal_ticks < 0xFFFF) s_no_signal_ticks++;
+
+    /* 第一次达到阈值：清屏并给出中文提示 + 诊断 */
     if (s_no_signal_ticks == NO_SIGNAL_LIMIT && !s_warn_on) {
         s_warn_on = 1;
+        LCD_Fill(BLACK);
         show_no_signal();
+        show_diag();
+        return;
+    }
+    /* 之后每累计 4 次刷新一次诊断，让计数持续更新（能看出是否在变化） */
+    if (s_warn_on && (s_no_signal_ticks % 4) == 0) {
+        show_diag();
     }
 }
 
@@ -275,12 +324,10 @@ static void send_ack(uint8_t cmd, uint8_t result)
 static void handle_cmd(void)
 {
     uint8_t cmd, chk = 0;
-    if (s_pkt_len != LINK_CMD_BYTES) return;
-    if (s_rx[0] != LINK_CMD_MAGIC1 || s_rx[1] != LINK_CMD_MAGIC2) return;
-    for (int i = 0; i < LINK_CMD_BYTES; i++) chk ^= s_rx[i];
+    for (int i = 0; i < LINK_CMD_BYTES; i++) chk ^= s_cmd[i];
     if (chk != 0) return;
 
-    cmd = s_rx[2];
+    cmd = s_cmd[2];
     switch (cmd) {
     case LINK_CMD_RELAY_ON:
         RELAY_ON();
@@ -304,23 +351,77 @@ static uint8_t pkt_xor_ok(void)
 {
     uint32_t i;
     uint8_t x = 0;
-    for (i = 0; i < LINK_PKT_BYTES; i++) x ^= s_rx[i];
+    for (i = 0; i < LINK_PKT_BYTES; i++) x ^= s_pkt[i];
     return (x == 0);
 }
 
-/* 重新武装 DMA 收下一包 */
-static void rx_rearm(void)
+/* 显示状态（跨包保持） */
+static uint8_t s_started;
+static uint8_t s_last_dir;
+
+/* ===========================================================================
+ * 处理一个已通过异或校验的完整图像包：查表 + 按行写屏
+ * =========================================================================== */
+static void img_packet(void)
 {
-    DMA_Cmd(DMA1_Channel5, DISABLE);
-    DMA_SetCurrDataCounter(DMA1_Channel5, LINK_PKT_BYTES);
-    DMA_Cmd(DMA1_Channel5, ENABLE);
+    uint8_t row, dir;
+    uint16_t rows, dst_w, disp_h, ox, oy, top_h, y, y0, y1;
+    const uint8_t *map;
+    bool rot;
+
+    dir = s_pkt[4];
+    if (dir >= LINK_DIR_COUNT) dir = LINK_DIR_0;
+    rot    = (dir == LINK_DIR_90 || dir == LINK_DIR_270);
+    rows   = rot ? LINK_PIX_W : LINK_PIX_H;
+    dst_w  = rot ? 120 : 160;
+    ox     = rot ? LINK_DISP_X1 : LINK_DISP_X0;
+    oy     = rot ? LINK_DISP_Y1 : LINK_DISP_Y0;
+    disp_h = rot ? 160 : LINK_DISP_H;
+    top_h  = oy;
+    map    = rot ? s_map120 : s_map160;
+
+    if (dir != s_last_dir) {
+        s_last_dir = dir;
+        LCD_Fill(BLACK);
+        show_mode(top_h);
+        if (!s_started)
+            LCD_ShowString(2, 300, "waiting ESP32...", WHITE, BLACK, 1);
+    }
+
+    row = s_pkt[3];
+    if (row >= rows) { if (n_row < 0xFFFF) n_row++; no_signal_bump(); return; }
+
+    if (s_warn_on) {
+        s_warn_on = 0;
+        s_last_dir = 0xFF;
+        LCD_Fill(BLACK);
+    }
+    s_no_signal_ticks = 0;
+
+    if (n_ok < 0xFFFF) n_ok++;
+
+    if (!s_started) {
+        s_started = 1;
+        LCD_FillArea(0, 288, LCD_WIDTH, LCD_HEIGHT - 288, BLACK);
+    }
+
+    expand_row(s_pkt + LINK_HDR_BYTES, map, dst_w);
+
+    y0 = (uint16_t)(((uint32_t)row * disp_h) / rows);
+    y1 = (uint16_t)((((uint32_t)row + 1u) * disp_h) / rows);
+    if (y1 <= y0) y1 = (uint16_t)(y0 + 1u);
+    for (y = y0; y < y1 && (uint16_t)(oy + y) < LCD_HEIGHT; y++) {
+        LCD_DrawRGB565Row(ox, (uint16_t)(oy + y), dst_w, s_row);
+    }
+
+    if (row == rows - 1) {
+        if (n_frame < 0xFFFF) n_frame++;
+    }
 }
 
 /* =========================================================================== */
 int main(void)
 {
-    uint8_t started = 0;
-    static uint8_t last_dir = 0;
     uint16_t i;
 
     delay_init();
@@ -339,81 +440,72 @@ int main(void)
 
     while (1)
     {
-        uint8_t row, dir;
-        uint16_t rows, dst_w, disp_h, ox, oy, top_h, y, y0, y1;
-        const uint8_t *map;
-        bool rot;
+        uint8_t b;
 
-        if (!s_pkt_ready) {
-            /* 还没有完整包：累计无信号 */
+        /* 扫描环形缓冲：按 magic 重新同步切包。
+         * 总线连续不断流，所以不靠空闲判断边界，纯靠 A5 5A / 5A A5 同步。 */
+        if (rx_pending() == 0) {
+            /* 没数据：先清 USART 溢出标志，否则 ORE 置位会阻断后续接收 */
+            if (USART1->SR & LINK_USART_SR_ORE) {
+                (void)USART1->SR;
+                (void)USART1->DR;
+                if (s_ore_cnt < 0xFFFF) s_ore_cnt++;
+            }
+            /* 累计无信号（约 2000 轮 ≈ 数百 ms） */
             static uint16_t idle_cnt;
-            if (++idle_cnt > 2000) { idle_cnt = 0; n_timeout++; no_signal_bump(); }
+            if (++idle_cnt > 2000) {
+                idle_cnt = 0;
+                n_timeout++;
+                no_signal_bump();
+            }
             continue;
         }
-        s_pkt_ready = 0;
+        b = rx_pop();
+        if (s_bytes_total < 0xFFFFFFFFUL) s_bytes_total++;
 
-        /* 命令帧（5A A5，7字节）先处理；处理完必定重武装 */
-        if (s_pkt_len == LINK_CMD_BYTES &&
-            s_rx[0] == LINK_CMD_MAGIC1 && s_rx[1] == LINK_CMD_MAGIC2) {
-            handle_cmd();
-            rx_rearm();
-            continue;
+        switch (s_st) {
+        /* ---- 图像包：A5 5A ... ---- */
+        case ST_IDLE:
+            if (b == LINK_MAGIC1)      { s_pkt[0] = b; s_cnt = 1; s_st = ST_IMG_MAGIC2; }
+            else if (b == LINK_CMD_MAGIC1) { s_cmd[0] = b; s_cnt = 1; s_st = ST_CMD_MAGIC2; }
+            break;
+        case ST_IMG_MAGIC2:
+            if (b == LINK_MAGIC2) {
+                s_pkt[1] = b; s_cnt = 2; s_st = ST_IMG_COLLECT;
+                if (s_magic_ok < 0xFFFFFFFFUL) s_magic_ok++;
+            } else if (b == LINK_MAGIC1) { s_pkt[0] = b; s_cnt = 1; }   /* 连续 A5，保持 */
+            else                         { s_st = ST_IDLE; }
+            break;
+        case ST_IMG_COLLECT:
+            s_pkt[s_cnt++] = b;
+            if (s_cnt >= LINK_PKT_BYTES) {
+                s_st = ST_IDLE;
+                if (pkt_xor_ok()) {
+                    if (s_pkt_ok < 0xFFFFFFFFUL) s_pkt_ok++;
+                    img_packet();
+                } else {
+                    if (s_xor_bad < 0xFFFF) s_xor_bad++;
+                    if (n_xor < 0xFFFF) n_xor++;
+                    no_signal_bump();
+                }
+            }
+            break;
+        /* ---- 命令帧：5A A5 ...（7 字节）---- */
+        case ST_CMD_MAGIC2:
+            if (b == LINK_CMD_MAGIC2)      { s_cmd[1] = b; s_cnt = 2; s_st = ST_CMD_COLLECT; }
+            else if (b == LINK_MAGIC1)     { s_pkt[0] = b; s_cnt = 1; s_st = ST_IMG_MAGIC2; }
+            else                           { s_st = ST_IDLE; }
+            break;
+        case ST_CMD_COLLECT:
+            s_cmd[s_cnt++] = b;
+            if (s_cnt >= LINK_CMD_BYTES) {
+                s_st = ST_IDLE;
+                handle_cmd();
+            }
+            break;
+        default:
+            s_st = ST_IDLE;
+            break;
         }
-
-        /* 图像包必须是 166B + magic A5 5A */
-        if (s_pkt_len != LINK_PKT_BYTES) { n_timeout++; no_signal_bump(); rx_rearm(); continue; }
-        if (s_rx[0] != LINK_MAGIC1 || s_rx[1] != LINK_MAGIC2) { n_magic++; no_signal_bump(); rx_rearm(); continue; }
-        if (!pkt_xor_ok()) { n_xor++; no_signal_bump(); rx_rearm(); continue; }
-
-        dir = s_rx[4];
-        if (dir >= LINK_DIR_COUNT) dir = LINK_DIR_0;
-        rot    = (dir == LINK_DIR_90 || dir == LINK_DIR_270);
-        rows   = rot ? LINK_PIX_W : LINK_PIX_H;
-        dst_w  = rot ? 120 : 160;
-        ox     = rot ? LINK_DISP_X1 : LINK_DISP_X0;
-        oy     = rot ? LINK_DISP_Y1 : LINK_DISP_Y0;
-        disp_h = rot ? 160 : LINK_DISP_H;
-        top_h  = oy;
-        map    = rot ? s_map120 : s_map160;
-
-        if (dir != last_dir) {
-            last_dir = dir;
-            LCD_Fill(BLACK);
-            show_mode(top_h);
-            if (!started) LCD_ShowString(2, 300, "waiting ESP32...", WHITE, BLACK, 1);
-        }
-
-        row = s_rx[3];
-        if (row >= rows) { n_row++; no_signal_bump(); rx_rearm(); continue; }
-
-        if (s_warn_on) {
-            s_warn_on = 0;
-            last_dir = 0xFF;
-            LCD_Fill(BLACK);
-        }
-        s_no_signal_ticks = 0;
-
-        if (n_ok < 0xFFFF) n_ok++;
-
-        if (!started) {
-            started = 1;
-            LCD_FillArea(0, 288, LCD_WIDTH, LCD_HEIGHT - 288, BLACK);
-        }
-
-        expand_row(s_rx + LINK_HDR_BYTES, map, dst_w);
-
-        y0 = (uint16_t)(((uint32_t)row * disp_h) / rows);
-        y1 = (uint16_t)((((uint32_t)row + 1u) * disp_h) / rows);
-        if (y1 <= y0) y1 = (uint16_t)(y0 + 1u);
-        for (y = y0; y < y1 && (uint16_t)(oy + y) < LCD_HEIGHT; y++) {
-            LCD_DrawRGB565Row(ox, (uint16_t)(oy + y), dst_w, s_row);
-        }
-
-        if (row == rows - 1) {
-            if (n_frame < 0xFFFF) n_frame++;
-        }
-
-        /* 本包已用完，武装下一包 */
-        rx_rearm();
     }
 }

@@ -46,7 +46,7 @@ void app_main(void)
     ESP_LOGI(TAG, "=========================================");
     ESP_LOGI(TAG, "ESP32-S31 MAG160 热成像监控 启动");
     ESP_LOGI(TAG, "链路: UART1 GPIO38(TX)/GPIO43(RX) @4.5Mbps");
-    ESP_LOGI(TAG, "网页: WiFi STA G203 + WebSerial(USB-C)");
+    ESP_LOGI(TAG, "网页: WiFi(凭据存 NVS) + 配网热点 + WebSerial(USB-C)");
     ESP_LOGI(TAG, "=========================================");
 
     /* 监控网站（WiFi + HTTP/WebSocket） */

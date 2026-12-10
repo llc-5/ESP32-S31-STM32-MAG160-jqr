@@ -111,7 +111,7 @@
 #define LINK_DISP_Y1      40u
 
 /* 物理层 */
-#define LINK_UART_BAUD    4500000UL
+#define LINK_UART_BAUD    1500000UL
 #define LINK_UART_DATA    8u
 #define LINK_UART_STOP    1u
 #define LINK_UART_PARITY  0u

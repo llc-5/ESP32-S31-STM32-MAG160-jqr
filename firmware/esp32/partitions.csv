@@ -1,0 +1,14 @@
+﻿# MAG160 热成像系统分区表（2MB flash）
+# 目标：网页存文件系统（改网页不用重编译），WiFi 凭据与 API key 存 NVS（不入固件）
+#
+# Name,     Type, SubType,  Offset,    Size,      说明
+# nvs       data, nvs,      0x9000,    0x6000,    WiFi 凭据 + API key 等 24KB
+# otadata   data, ota,      0xF000,    0x2000,    OTA 数据 8KB
+# phy_init  data, phy,      0x11000,   0x1000,   射频校准 4KB
+# factory   app,  factory,  0x20000,   0x130000,  应用固件 1.1875MB（原 1MB，缓解空间紧张）
+# storage   data, spiffs,   0x150000,  0xB0000,   网页文件系统 704KB
+nvs,      data, nvs,      0x9000,    0x6000,
+otadata,  data, ota,      0xF000,    0x2000,
+phy_init, data, phy,      0x11000,   0x1000,
+factory,  app,  factory,  0x20000,   0x130000,
+storage,  data, spiffs,   0x150000,  0xB0000,

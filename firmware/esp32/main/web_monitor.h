@@ -8,7 +8,8 @@
 /* ============================================================================
  * 监控网站：WiFi(STA) + WebSerial(USB-C) 双通道，同一份页面协议
  *
- * 通道 A - WiFi：ESP32 连 G203，托管网页，浏览器用 WebSocket 连 ESP32。
+ * 通道 A - WiFi：连 NVS 里保存的 WiFi（未配置时开热点配网），
+ *          托管网页，浏览器用 WebSocket 连 ESP32。
  * 通道 B - WebSerial：浏览器用 USB-C(COM7 USB-Serial-JTAG 或 COM10) 直接
  *          与 UART0 通信，走同一套 JSON 文本行协议。
  *
