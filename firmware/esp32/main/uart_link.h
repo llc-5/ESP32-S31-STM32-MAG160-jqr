@@ -20,6 +20,16 @@ esp_err_t uart_link_init(void);
 
 /* 发一整包 166B 图像（调用方已填好 magic/帧号/行号/dir/xor）。
  * mutex 保护，返回 ESP_OK 表示整包写入 UART FIFO 成功。 */
+/* 运行时切波特率（自动探测用） */
+esp_err_t uart_link_set_baud(uint32_t baud);
+
+/* 在该波特率下握手一次：发 GET_STATUS 等 ACK。
+ * 返回该波特率表示对端应答正常，返回 0 表示对端不认这档速率。 */
+uint32_t uart_link_probe(uint32_t baud);
+
+/* 整帧一次性发送：len = 行数 × 每行包长，中间不插空闲 */
+esp_err_t uart_link_send_frame(const uint8_t *buf, size_t len);
+
 esp_err_t uart_link_send_image(const uint8_t *pkt, size_t len);
 
 /* 发继电器命令并等待 STM32 的 ACK。

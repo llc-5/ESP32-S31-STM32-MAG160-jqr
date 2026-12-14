@@ -28,9 +28,10 @@
  *   热成像伪彩本质只有 256 色。传索引 1 字节/像素，带宽直接减半。
  *   160×120 索引只要 19200 字节/帧；放大交给 STM32 顺手做。
  *
- * 物理层：UART，4.5Mbps 8N1，3.3V TTL，ESP32 为主机单向发送画面。
- *   166B × 120 包 = 19920B/帧；4.5Mbps 下约 44ms/帧（≈22fps），
- *   高于 MAG160 源 15fps。接线 >20cm 时两端同降到 3Mbps（约 66ms/帧）。
+ * 物理层：UART，3Mbps 8N1，3.3V TTL，ESP32 为主机单向发送画面。
+ *   整帧一次性灌进发送 FIFO（不再逐包插 120us 空闲）：
+ *   dir 0/2 共 19920 B ≈ 66ms/帧；dir 1/3 共 20160 B ≈ 67ms/帧。
+ *   4.5Mbps 是 STM32 侧 USART1 理论上限（72MHz/16），线短可再提。
  *
  * 接线（目标板：乐鑫 ESP32-S31-Function-CoreBoard-1，J2 排针）：
  *   ESP32 GPIO38 (TX, J2-22) -> STM32 PA10 (USART1_RX)
@@ -59,9 +60,19 @@
 /* 源画幅 160×120（热成像原生分辨率） */
 #define LINK_PIX_W        160u
 #define LINK_PIX_H        120u
-#define LINK_ROW_BYTES    160u
+#define LINK_ROW_BYTES    160u    /* dir 0/2：每行 160 字节 */
+#define LINK_ROW_BYTES_ROT 120u   /* dir 1/3：每行 120 字节（旋转后只有 120 列） */
 #define LINK_HDR_BYTES    6u
-#define LINK_PKT_BYTES    (LINK_HDR_BYTES + LINK_ROW_BYTES)  /* 166 */
+#define LINK_PKT_BYTES    (LINK_HDR_BYTES + LINK_ROW_BYTES)  /* 166，非旋转时的包长 */
+#define LINK_PKT_BYTES_MAX LINK_PKT_BYTES
+
+/* 包长随方向变：旋转后不再用 0 补齐到 166，省掉每帧 25% 的填充字节。
+ * 两端都按「第 4 字节 dir 已知后」算包长，异或也只算实际长度。
+ *   dir 0/2：6+160 = 166 B/行 × 120 行 = 19920 B
+ *   dir 1/3：6+120 = 126 B/行 × 160 行 = 20160 B */
+#define LINK_PKT_LEN(dir_) (LINK_HDR_BYTES + \
+        (((dir_) == LINK_DIR_90 || (dir_) == LINK_DIR_270) ? LINK_ROW_BYTES_ROT : LINK_ROW_BYTES))
+#define LINK_ROWS(dir_)    ((((dir_) == LINK_DIR_90 || (dir_) == LINK_DIR_270) ? LINK_PIX_W : LINK_PIX_H))
 
 /* 显示方向：按键循环切换
  *   dir 0：原样      160×120 → 160×120 @ (40,70)
@@ -111,7 +122,9 @@
 #define LINK_DISP_Y1      40u
 
 /* 物理层 */
-#define LINK_UART_BAUD    1500000UL
+#define LINK_UART_BAUD    3000000UL     /* 方案2：1.5M -> 3M（STM32 上限 4.5M） */
+/* 旧固件兼容速率：STM32 还没烧新 hex 时，ESP32 探测不到 ACK 就自动回落到这档 */
+#define LINK_UART_BAUD_LEGACY 1500000UL
 #define LINK_UART_DATA    8u
 #define LINK_UART_STOP    1u
 #define LINK_UART_PARITY  0u

@@ -3,82 +3,186 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>MAG160 设备配置</title>
-<style>
-:root{--bg:#0d1117;--card:#161b22;--bd:#30363d;--fg:#e6edf3;--mut:#8b949e;--acc:#58a6ff;--ok:#238636;--err:#da3633}
-*{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.6 -apple-system,"Microsoft YaHei",sans-serif;padding:20px;display:flex;justify-content:center}
-.wrap{width:100%;max-width:460px}
-h1{font-size:19px;margin:0 0 6px}
-.sub{color:var(--mut);font-size:13px;margin-bottom:18px}
-.card{background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:18px}
-label{display:block;font-size:13px;color:var(--mut);margin:14px 0 5px}
-label:first-of-type{margin-top:0}
-input{width:100%;background:#0d1117;color:var(--fg);border:1px solid var(--bd);border-radius:7px;padding:10px 12px;font-size:14px;font-family:inherit}
-input:focus{outline:none;border-color:var(--acc)}
-button{width:100%;margin-top:20px;background:var(--ok);color:#fff;border:none;border-radius:7px;padding:12px;font-size:15px;cursor:pointer;font-weight:600}
-button:hover{filter:brightness(1.1)}
-button:disabled{opacity:.55;cursor:default}
-.msg{margin-top:14px;padding:10px 12px;border-radius:7px;font-size:13px;display:none}
-.msg.ok{display:block;background:rgba(35,134,54,.18);border:1px solid var(--ok);color:#7ee2a8}
-.msg.err{display:block;background:rgba(218,54,51,.15);border:1px solid var(--err);color:#ff9b96}
-.tip{margin-top:16px;font-size:12px;color:var(--mut);line-height:1.7}
-code{background:#21262d;padding:1px 5px;border-radius:4px;font-size:12px}
-</style>
+<title>MAG160 · 配置</title>
+<link rel="stylesheet" href="/style.css">
 </head>
 <body>
-<div class="wrap">
-  <h1>MAG160 设备配置</h1>
-  <div class="sub">首次使用或更换网络时，在这里填写。信息保存在设备本地，不会上传。</div>
+
+<header>
+  <h1>⚡ MAG160 · 配置</h1>
+  <span class="dot" id="connDot"></span>
+  <span id="connText" class="muted small">未连接</span>
+  <span class="grow"></span>
+  <div class="row">
+    <a href="/"><button class="ghost">主页面</button></a>
+    <a href="/control"><button class="ghost">控制</button></a>
+  </div>
+</header>
+
+<nav>
+  <a href="/">主页面</a>
+  <a href="/control">控制</a>
+  <a class="active" href="/config">配置</a>
+</nav>
+
+<main>
+  <div class="grid2">
+    <!-- 网络 -->
+    <div class="card">
+      <h2>一、网络（WiFi）</h2>
+      <div class="kv"><span>STA 状态</span><b id="cfgSta">--</b></div>
+      <div class="kv"><span>设备 IP</span><b id="cfgIp" class="mono">--</b></div>
+      <div class="kv"><span>当前 SSID</span><b id="cfgSsid">--</b></div>
+      <div class="kv"><span>IP 方式</span><b id="cfgSipMode">--</b></div>
+
+      <label class="small muted" style="display:block;margin:14px 0 4px">静态 IP（留空 = DHCP 自动分配）</label>
+      <input id="sip" style="width:100%" placeholder="例如 192.168.1.200" autocomplete="off">
+      <p class="small muted" style="margin:6px 0 0">
+        填了就不再走 DHCP，地址永远不变。掩码固定 <span class="mono">255.255.255.0</span>，
+        网关自动取同网段 <span class="mono">.1</span>；建议挑路由器 DHCP 池外的地址（如 .200），
+        避免和别的设备撞车。
+      </p>
+
+      <label class="small muted" style="display:block;margin:14px 0 4px">WiFi 名称（SSID，仅 2.4GHz）</label>
+      <input id="ssid" style="width:100%" placeholder="例如 G203" autocomplete="off">
+
+      <label class="small muted" style="display:block;margin:10px 0 4px">WiFi 密码（开放网络留空）</label>
+      <input id="pass" type="password" style="width:100%" placeholder="留空表示不加密" autocomplete="off">
+
+      <p class="small muted" style="margin:10px 0 0">
+        热点 <span class="mono">MAG160-Setup</span>（密码 <span class="mono">mag160setup</span>）始终可用，
+        连不上路由器时开 <span class="mono">http://192.168.4.1/</span> 就能回到本页。
+      </p>
+    </div>
+
+    <!-- AI -->
+    <div class="card">
+      <h2>二、AI 语音识别（DeepSeek）</h2>
+      <div class="kv"><span>密钥</span><b id="cfgKey">--</b></div>
+      <div class="kv"><span>接口</span><b class="mono">/v1/tools/asr</b></div>
+      <div class="kv"><span>语音功能</span><b id="cfgAi">--</b></div>
+
+      <label class="small muted" style="display:block;margin:14px 0 4px">API Key（sk- 开头）</label>
+      <input id="key" style="width:100%" placeholder="sk-..." autocomplete="off">
+
+      <label class="small muted" style="display:block;margin:10px 0 4px">接口域名（一般不用改）</label>
+      <input id="host" style="width:100%" value="api.deepseek.com" autocomplete="off">
+
+      <p class="small muted" style="margin:10px 0 0">
+        Key 只保存在设备 NVS 里，不进代码、不进 Git。保存后无需重启，语音任务自己会捡起来。
+      </p>
+    </div>
+  </div>
 
   <div class="card">
-    <label for="ssid">WiFi 名称（SSID）</label>
-    <input id="ssid" autocomplete="off" placeholder="你家或公司的 WiFi 名称">
-
-    <label for="pass">WiFi 密码</label>
-    <input id="pass" type="password" autocomplete="off" placeholder="留空表示开放网络">
-
-    <label for="key">AI API Key（可选）</label>
-    <input id="key" autocomplete="off" placeholder="sk-...">
-
-    <button id="save">保存并重启</button>
-    <div id="msg" class="msg"></div>
+    <div class="row">
+      <button class="primary" id="save" style="padding:10px 22px">保存配置</button>
+      <button id="btnRefresh" class="ghost">刷新状态</button>
+      <span id="msg" class="small"></span>
+    </div>
+    <p class="small muted" style="margin:10px 0 0">
+      两项都填好（联网成功 + 密钥有效）后，主页面的红色不可用提示会自动消失，语音即可工作。
+    </p>
   </div>
+</main>
 
-  <div class="tip">
-    设备重启后会自动连接上面的 WiFi。若连接成功，用设备串口日志显示的 IP 访问监控页面。<br>
-    连不上时设备会重新开启热点 <code>MAG160-Setup</code>，再打开本页面即可重新配置。
-  </div>
-</div>
+<footer>MAG160 · 配置页 · 凭据存设备本地，不上传</footer>
 
+<script src="/mag.js"></script>
 <script>
-const $=id=>document.getElementById(id);
+const el = id => document.getElementById(id);
+let sipDirty = false;          /* 用户动过静态 IP 输入框才把它提交上去 */
+el('sip').addEventListener('input', () => { sipDirty = true; });
 
-function show(kind,text){
-  const m=$('msg'); m.className='msg '+kind; m.textContent=text;
+async function refresh() {
+  try {
+    const o = await (await fetch('/api/status', { cache: 'no-store' })).json();
+    el('cfgSta').innerHTML = o.wifi ? '<span class="tag g">已连上路由器</span>' : '<span class="tag y">未连上（仅热点）</span>';
+    el('cfgIp').textContent = o.ip || '--';
+    el('cfgSsid').textContent = o.ssid || '（未配置）';
+    el('cfgSipMode').innerHTML = o.sip ? '<span class="tag g">静态 ' + o.sip + '</span>'
+                                       : '<span class="tag y">DHCP</span>';
+    if (!sipDirty) el('sip').value = o.sip || '';
+    el('cfgKey').innerHTML = o.key ? '<span class="tag g">已设置</span>' : '<span class="tag r">未设置</span>';
+    el('cfgAi').innerHTML = o.ai ? '<span class="tag g">可用</span>'
+      : (o.wifi ? '<span class="tag r">不可用：缺密钥</span>' : '<span class="tag r">不可用：未联网</span>');
+    if (!el('host').value) el('host').value = o.host || 'api.deepseek.com';
+    return o;
+  } catch (e) {
+    el('cfgSta').innerHTML = '<span class="tag r">读取失败</span>';
+    return null;
+  }
 }
 
-$('save').onclick=async ()=>{
-  const ssid=$('ssid').value.trim();
-  const pass=$('pass').value;
-  const key=$('key').value.trim();
-  if(!ssid){ show('err','请填写 WiFi 名称'); return; }
+el('btnRefresh').onclick = refresh;
 
-  $('save').disabled=true;
-  try{
-    const r=await fetch('/api/config',{
-      method:'POST',
-      headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({ssid,password:pass,api_key:key})
+el('save').onclick = async () => {
+  const ssid = el('ssid').value.trim();
+  const pass = el('pass').value;
+  const key = el('key').value.trim();
+  const host = el('host').value.trim();
+  const sip = el('sip').value.trim();
+
+  if (!ssid && !key && !host && !sipDirty) {
+    el('msg').innerHTML = '<span class="tag r">没有可保存的内容</span>';
+    return;
+  }
+  if (sip && (sip.match(/\./g) || []).length !== 3) {
+    el('msg').innerHTML = '<span class="tag r">静态 IP 格式不对，要写成 192.168.1.200 这样</span>';
+    return;
+  }
+  if (key && !key.startsWith('sk-')) {
+    el('msg').innerHTML = '<span class="tag y">注意：DeepSeek 的 Key 通常以 sk- 开头，确认没粘错</span>';
+  }
+
+  const payload = { ssid, password: pass, api_key: key, ai_host: host };
+  if (sipDirty) payload.static_ip = sip;
+
+  el('save').disabled = true;
+  try {
+    const r = await fetch('/api/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
     });
-    const t=await r.text();
-    if(r.ok){ show('ok','已保存，设备正在重启…之后会连接 ' + ssid); }
-    else { show('err','保存失败：'+t); $('save').disabled=false; }
-  }catch(e){
-    show('err','请求失败：'+e);
-    $('save').disabled=false;
+    const t = await r.text();
+    if (!r.ok) {
+      el('msg').innerHTML = '<span class="tag r">保存失败：' + t + '</span>';
+      el('save').disabled = false;
+      return;
+    }
+    el('msg').innerHTML = '<span class="tag g">已保存</span>' +
+      (ssid ? '，正在连接 ' + ssid + ' …' : (sipDirty ? '，正在切换 IP 方式 …' : ''));
+    el('key').value = '';
+    sipDirty = false;
+    if (ssid || payload.static_ip !== undefined) await waitIp(ssid);
+    else { await refresh(); el('save').disabled = false; }
+  } catch (e) {
+    el('msg').innerHTML = '<span class="tag r">请求失败：' + e + '</span>';
+    el('save').disabled = false;
   }
 };
+
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+async function waitIp(ssid) {
+  for (let i = 0; i < 40; i++) {
+    await sleep(1000);
+    const o = await refresh();
+    if (o && o.wifi && o.ip && o.ip !== '0.0.0.0') {
+      /* 填了静态 IP 时，先拿到的会是 DHCP 地址，等它真正切到静态 IP 再报地址 */
+      if (o.sip && o.ip !== o.sip) continue;
+      el('msg').innerHTML = '<span class="tag g">已连接</span> 设备地址 ' +
+        '<a href="http://' + o.ip + '/" style="color:#3fb950;font-weight:600">http://' + o.ip + '/</a>';
+      el('save').disabled = false;
+      return;
+    }
+  }
+  el('msg').innerHTML = '<span class="tag r">40 秒内没连上</span> 请检查 SSID/密码；热点 MAG160-Setup 仍可用';
+  el('save').disabled = false;
+}
+
+refresh();
+setInterval(() => { if (document.visibilityState === 'visible') refresh(); }, 5000);
 </script>
 </body>
 </html>

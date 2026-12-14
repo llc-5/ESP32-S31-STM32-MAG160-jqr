@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MAG160 · 控制</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+
+<div id="banner"></div>
+
+<header>
+  <h1>⚡ MAG160 · 控制台</h1>
+  <span class="dot" id="connDot"></span>
+  <span id="connText" class="muted small">未连接</span>
+  <span class="grow"></span>
+  <div class="row">
+    <a href="/"><button class="ghost">主页面</button></a>
+    <a href="/config"><button class="primary">配置</button></a>
+  </div>
+</header>
+
+<nav>
+  <a href="/">主页面</a>
+  <a class="active" href="/control">控制</a>
+  <a href="/config">配置</a>
+</nav>
+
+<main>
+  <div class="grid2">
+    <!-- 继电器 -->
+    <div class="card">
+      <h2>继电器（STM32 PB5）</h2>
+      <div class="row">
+        <button class="ok big" id="btnRelayOn">闭合继电器</button>
+        <button class="big" id="btnRelayOff">断开继电器</button>
+      </div>
+      <div class="kv" style="margin-top:12px"><span>状态</span><b id="relayState">未知</b></div>
+      <p class="small muted" style="margin:10px 0 0">
+        ACK result=0 表示 STM32 真的动作了，不是 ESP32 发出去了。
+        链路：网页 → ESP32 → UART2（IO47/IO48）→ STM32 USART3 → PB5。
+      </p>
+    </div>
+
+    <!-- 电机 -->
+    <div class="card">
+      <h2>电机（2×TB6612 · 四轮）</h2>
+      <div class="pad">
+        <button></button>
+        <button class="primary" data-motor="motor_fwd">前进</button>
+        <button></button>
+        <button class="primary" data-motor="motor_left">左转</button>
+        <button class="mid" data-motor="motor_stop">停止</button>
+        <button class="primary" data-motor="motor_right">右转</button>
+        <button></button>
+        <button class="primary" data-motor="motor_back">后退</button>
+        <button></button>
+      </div>
+      <div class="kv" style="margin-top:12px"><span>状态</span><b id="motorState">当前：停止</b></div>
+      <p class="small muted" style="margin:10px 0 0">
+        两片 TB6612 四路独立：板1 两轮为左侧，板2 两轮为右侧，左右转 = 一侧反转、另一侧正转，原地转。停止为滑行停止。
+      </p>
+    </div>
+  </div>
+
+  <!-- 语音 -->
+  <div class="card">
+    <h2>语音控制（板载数字麦 + 在线识别）</h2>
+    <div class="row" style="margin-bottom:10px">
+      <span class="tag" id="voiceTag">未知</span>
+      <span class="small muted">识别在设备端完成，不需要手机/电脑参与</span>
+    </div>
+    <div class="voice" id="voiceBox">
+      说「打开继电器」「关闭继电器」「前进」「后退」「左转」「右转」「停止」<br>
+      <span class="small muted">识别结果会实时出现在这里与主页面日志。</span>
+    </div>
+  </div>
+
+  <!-- ACK 记录 -->
+  <div class="card">
+    <h2>最近 ACK</h2>
+    <table>
+      <thead><tr><th>时间</th><th>命令</th><th>result</th><th>结论</th></tr></thead>
+      <tbody id="ackBody"><tr><td colspan="4" class="muted">暂无</td></tr></tbody>
+    </table>
+  </div>
+</main>
+
+<footer>MAG160 · 控制页 · 所有动作都经 STM32 执行并回 ACK</footer>
+
+<script src="/mag.js"></script>
+<script>
+const el = id => document.getElementById(id);
+
+MAG.on('ack', o => {
+  const ok = o.result === 0;
+  const tb = el('ackBody');
+  if (tb.dataset.empty !== '0') { tb.innerHTML = ''; tb.dataset.empty = '0'; }
+  const tr = document.createElement('tr');
+  tr.innerHTML = '<td class="mono">' + new Date().toLocaleTimeString('zh-CN', { hour12: false }) + '</td>' +
+    '<td class="mono">' + o.cmd + '</td><td>' + o.result + '</td>' +
+    '<td><span class="tag ' + (ok ? 'g' : 'r') + '">' + (ok ? 'STM32 已执行' : '未执行') + '</span></td>';
+  tb.prepend(tr);
+  while (tb.children.length > 20) tb.lastChild.remove();
+});
+
+MAG.on('status', o => {
+  const t = el('voiceTag');
+  if (o.ai) { t.textContent = '可用'; t.className = 'tag g'; }
+  else if (!o.wifi) { t.textContent = '不可用：未联网'; t.className = 'tag r'; }
+  else if (!o.key) { t.textContent = '不可用：未配置密钥'; t.className = 'tag r'; }
+  else { t.textContent = '不可用'; t.className = 'tag r'; }
+});
+
+MAG.on('voice', o => {
+  el('voiceBox').innerHTML =
+    '听到：<b>' + o.text.replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c])) + '</b><br>' +
+    '结果：' + (o.cmd ? '<span class="tag ' + (o.ok ? 'g' : 'r') + '">' + o.cmd + (o.ok ? ' 已执行' : ' 执行失败') + '</span>'
+                      : '<span class="tag y">没匹配到命令</span>');
+});
+
+el('btnRelayOn').onclick = () => MAG.cmd('relay_on');
+el('btnRelayOff').onclick = () => MAG.cmd('relay_off');
+document.querySelectorAll('[data-motor]').forEach(b => {
+  b.onclick = () => MAG.cmd(b.dataset.motor);
+});
+
+MAG.autoStart();
+function pullStatus() {
+  fetch('/api/status', { cache: 'no-store' }).then(r => r.json()).then(o => {
+    MAG.state.wifi = !!o.wifi; MAG.state.key = !!o.key;
+    MAG.state.relay = !!o.relay; MAG.state.motor = o.motor || 0;
+    MAG.paintRelay(); MAG.paintMotor(); MAG.updateBanner();
+    const t = el('voiceTag');
+    if (o.wifi && o.key) { t.textContent = '可用'; t.className = 'tag g'; }
+    else { t.textContent = o.wifi ? '不可用：未配置密钥' : '不可用：未联网'; t.className = 'tag r'; }
+  }).catch(() => { });
+}
+pullStatus();
+setInterval(pullStatus, 1200);
+</script>
+</body>
+</html>

@@ -1,14 +1,18 @@
-﻿# MAG160 热成像系统分区表（2MB flash）
-# 目标：网页存文件系统（改网页不用重编译），WiFi 凭据与 API key 存 NVS（不入固件）
+# MAG160 热成像系统分区表（16MB flash）
+# 目标：固件留够空间（后续要装 ESP-SR 唤醒词+命令词模型），网页单独文件系统，
+#      WiFi 凭据与 API key 存 NVS（不入固件）
 #
 # Name,     Type, SubType,  Offset,    Size,      说明
 # nvs       data, nvs,      0x9000,    0x6000,    WiFi 凭据 + API key 等 24KB
 # otadata   data, ota,      0xF000,    0x2000,    OTA 数据 8KB
 # phy_init  data, phy,      0x11000,   0x1000,   射频校准 4KB
-# factory   app,  factory,  0x20000,   0x130000,  应用固件 1.1875MB（原 1MB，缓解空间紧张）
-# storage   data, spiffs,   0x150000,  0xB0000,   网页文件系统 704KB
+# factory   app,  factory,  0x20000,   0x600000,  应用固件 6MB（含语音模型余量）
+# storage   data, spiffs,   0x620000,  0x200000,  网页+音频提示音 2MB
+# model 0x820000 4MB：ESP-SR 唤醒词+命令词模型（srmodels.bin）
+# 剩余 0xC20000~0x1000000 约 3.9MB 未分配，留给标定数据/日志
 nvs,      data, nvs,      0x9000,    0x6000,
 otadata,  data, ota,      0xF000,    0x2000,
 phy_init, data, phy,      0x11000,   0x1000,
-factory,  app,  factory,  0x20000,   0x130000,
-storage,  data, spiffs,   0x150000,  0xB0000,
+factory,  app,  factory,  0x20000,   0x600000,
+storage,  data, spiffs,   0x620000,  0x200000,
+model,    data, spiffs,   0x820000,  0x400000,

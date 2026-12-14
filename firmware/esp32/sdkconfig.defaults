@@ -22,3 +22,8 @@ CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
 # SPIFFS 文件系统（网页存这里，改网页不必重编译）
 CONFIG_SPIFFS_MAX_PARTITIONS=3
 CONFIG_SPIFFS_OBJ_NAME_LEN=32
+
+# 热像任务整帧写 UART 会长时间占满 CPU，IDLE 任务被饿死 → 刷 task_wdt 日志并拖慢 httpd。
+# 关掉两核的 IDLE 任务看门狗检查（PANIC 本来就没开，只影响日志噪音与响应速度）。
+# CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU0 is not set
+# CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU1 is not set

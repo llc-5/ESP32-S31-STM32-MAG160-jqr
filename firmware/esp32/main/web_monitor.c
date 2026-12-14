@@ -1,19 +1,28 @@
 /* ============================================================================
- * 监控网站 + 设备配置（全配置化：网页在 SPIFFS，凭据在 NVS）
+ * 监控网站（三页版）+ 设备配置
  *
  * 设计要点：
- *   1. 网页文件放在 SPIFFS 分区（storage），改网页只需重传文件，不必重编译。
- *   2. WiFi 凭据与 AI API Key 存 NVS，代码里不出现任何凭据，公开仓库也不泄密。
- *   3. 无配置时开热点 MAG160-Setup，手机连上去填表配网（/config 页面）。
- *   4. 有配置时用 APSTA：一边连目标 WiFi，一边保留热点兜底，
- *      即使密码写错也能连热点重配（不必按复位键）。
+ *   1. 网页文件在 SPIFFS：/ (主页) /control (控制) /config (配置)
+ *      改网页只需重传文件，不必重编译 C 代码。
+ *   2. WiFi 凭据与 AI Key 存 NVS，代码里不出现任何凭据。
+ *   3. 无配置时开热点 MAG160-Setup，手机连上去填表。
+ *   4. 多客户端：主页面看画面、控制页同时操作，互不踢人（最多 4 个）。
  *
  * 路由：
- *   GET  /            监控主页（spiffs/index.html）
- *   GET  /config      配网页（spiffs/config.html）
- *   POST /api/config  保存 WiFi/Key 到 NVS 并重启
- *   GET  /ws          WebSocket：热像帧、状态、日志、继电器
+ *   GET  /            主页面：热像 + 日志
+ *   GET  /control     控制页：继电器 + 电机 + 语音状态
+ *   GET  /config      配置页：WiFi + AI Key
+ *   GET  /style.css   公共样式
+ *   GET  /mag.js      公共脚本
+ *   POST /api/config  保存配置（ssid 可留空，只改 AI Key 也能存）
+ *   GET  /api/status  状态（配网页轮询拿 IP）
+ *   GET  /frame.raw   最近一帧索引图（原始 160×120 字节，尺寸走 X-W/X-H 头）
+ *   GET  /ws          WebSocket：状态 / ACK / 日志 / 语音（大帧不再走 WS）
+ *   GET  /（星号兜底）  旧地址（/index.html 等）302 回正规路由，
+ *                     其余返回带链接和本机 IP 的 404 页
  * ========================================================================== */
+
+#define WEB_USE_MDNS    1          /* 1 = 开 mDNS（http://mag160.local/） */
 
 #include <string.h>
 #include <stdio.h>
@@ -28,6 +37,9 @@
 #include "esp_netif.h"
 #include "esp_http_server.h"
 #include "esp_spiffs.h"
+#if WEB_USE_MDNS
+#include "mdns.h"
+#endif
 #include "nvs.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -35,7 +47,8 @@
 
 #include "web_monitor.h"
 #include "uart_link.h"
-#include "link_uart.h"
+#include "cmd_link.h"
+#include "link_cmd.h"
 
 static const char *TAG = "WEB";
 
@@ -44,18 +57,27 @@ static const char *TAG = "WEB";
 #define KEY_SSID        "ssid"
 #define KEY_PASS        "pass"
 #define KEY_APIKEY      "apikey"
+#define KEY_AIHOST      "aihost"
+#define KEY_STATICIP    "sip"        /* 静态 IP：空串 = 用 DHCP */
 
 /* ---- 配网热点 ---- */
 #define AP_SSID         "MAG160-Setup"
 #define AP_PASS         "mag160setup"
 #define HTTP_PORT       80
 #define WS_URI          "/ws"
+#define WS_MAX_CLIENTS  4
 
 #define SPIFFS_MOUNT    "/spiffs"
 #define PATH_INDEX      "/spiffs/index.html"
+#define PATH_CONTROL    "/spiffs/control.html"
 #define PATH_CONFIG     "/spiffs/config.html"
+#define PATH_CSS        "/spiffs/style.css"
+#define PATH_JS         "/spiffs/mag.js"
 
-static int s_ws_fd = -1;
+/* 默认 AI 端点（DeepSeek 语音识别），网页上可改 */
+#define AI_HOST_DEFAULT "api.deepseek.com"
+
+static int s_ws_fd[WS_MAX_CLIENTS];
 static httpd_handle_t s_httpd;
 static SemaphoreHandle_t s_ws_lock;
 
@@ -65,14 +87,29 @@ static uint32_t s_last_fpa;
 static float    s_last_fps;
 static uint8_t  s_last_dir, s_last_w, s_last_h;
 static uint32_t s_frames;
-static bool     s_relay_on;
+static volatile bool s_relay_on;
+static volatile uint8_t s_motor;          /* 1 前进 2 后退 3 左转 4 右转 0 停 */
+
+/* 最近一帧的原始索引值（网页用 GET /frame.raw 取走）。
+ * 不走 WebSocket：19.2KB 的帧转 base64 + JSON 要 ~25.7KB，
+ * 移动端弱信号下容易半截，画面就成乱码；改成一个独立二进制接口。 */
+static uint8_t  s_frame_buf[160 * 120];
+static volatile uint16_t s_fr_w = 160, s_fr_h = 120;
+static volatile uint8_t  s_fr_dir;
+static volatile uint32_t s_fr_seq;
 
 /* 当前配置 */
 static char s_ssid[33];
 static char s_pass[65];
 static char s_apikey[128];
+static char s_aihost[64];
+static char s_static_ip[16];       /* 空串 = DHCP；填了就是固定地址（如 192.168.1.200） */
+static bool s_static_applied;      /* 本次上电是否已经切到静态 IP（避免反复切） */
 static bool s_has_config;
-static bool s_ap_only;      /* 纯热点模式（未配网）：访问 / 时自动跳配网页 */
+
+/* STA 实时状态 */
+static char s_ip_str[16] = "0.0.0.0";
+static volatile bool s_sta_connected;
 
 /* ---------------------------------------------------------------------------
  * NVS 读写
@@ -91,84 +128,203 @@ static bool cfg_load(void)
     sz = sizeof(s_apikey);
     if (nvs_get_str(h, KEY_APIKEY, s_apikey, &sz) != ESP_OK) s_apikey[0] = 0;
 
+    sz = sizeof(s_aihost);
+    if (nvs_get_str(h, KEY_AIHOST, s_aihost, &sz) != ESP_OK || !s_aihost[0]) {
+        strncpy(s_aihost, AI_HOST_DEFAULT, sizeof(s_aihost) - 1);
+        s_aihost[sizeof(s_aihost) - 1] = 0;
+    }
+
+    sz = sizeof(s_static_ip);
+    if (nvs_get_str(h, KEY_STATICIP, s_static_ip, &sz) != ESP_OK) s_static_ip[0] = 0;
+
     nvs_close(h);
     return ok;
 }
 
-static esp_err_t cfg_save(const char *ssid, const char *pass, const char *apikey)
+static esp_err_t cfg_save(const char *ssid, const char *pass,
+                          const char *apikey, const char *aihost,
+                          const char *staticip)
 {
     nvs_handle_t h;
     esp_err_t err = nvs_open(NVS_NS, NVS_READWRITE, &h);
     if (err != ESP_OK) return err;
 
-    nvs_set_str(h, KEY_SSID, ssid);
-    nvs_set_str(h, KEY_PASS, pass ? pass : "");
+    if (ssid && ssid[0]) nvs_set_str(h, KEY_SSID, ssid);
+    if (pass) nvs_set_str(h, KEY_PASS, pass);
     if (apikey) nvs_set_str(h, KEY_APIKEY, apikey);
+    if (aihost && aihost[0]) nvs_set_str(h, KEY_AIHOST, aihost);
+    /* 静态 IP：传进来的是空串就删掉键，回到 DHCP */
+    if (staticip) {
+        if (staticip[0]) nvs_set_str(h, KEY_STATICIP, staticip);
+        else             nvs_erase_key(h, KEY_STATICIP);
+    }
     err = nvs_commit(h);
     nvs_close(h);
     return err;
 }
 
 /* ---------------------------------------------------------------------------
- * base64（发送索引图用）
+ * 静态 IP
+ *   s_static_ip 为空 -> DHCP（默认）
+ *   填了 x.x.x.y    -> 停掉 DHCP 客户端，写死地址；掩码固定 255.255.255.0，
+ *                     网关取同网段 x.x.x.1，DNS 也指到网关（家用路由基本都这样）
+ *   改完必须重新 connect，网卡才会用新地址重新拿 ARP/路由。
  * ------------------------------------------------------------------------- */
-static const char b64t[] =
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-static int b64_encode(const uint8_t *in, int len, char *out)
+static void wifi_apply_ip(void)
 {
-    int i = 0, j = 0;
-    while (i + 2 < len) {
-        unsigned v = (in[i] << 16) | (in[i+1] << 8) | in[i+2];
-        out[j++] = b64t[(v >> 18) & 63];
-        out[j++] = b64t[(v >> 12) & 63];
-        out[j++] = b64t[(v >> 6) & 63];
-        out[j++] = b64t[v & 63];
-        i += 3;
+    esp_netif_t *nif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+    if (!nif) {
+        ESP_LOGW(TAG, "拿不到 STA 网卡句柄，静态 IP 未生效");
+        return;
     }
-    if (i < len) {
-        unsigned v = in[i] << 16;
-        if (i + 1 < len) v |= in[i+1] << 8;
-        out[j++] = b64t[(v >> 18) & 63];
-        out[j++] = b64t[(v >> 12) & 63];
-        out[j++] = (i + 1 < len) ? b64t[(v >> 6) & 63] : '=';
-        out[j++] = '=';
+
+    if (!s_static_ip[0]) {
+        esp_netif_dhcpc_start(nif);       /* 已经是 start 状态会返回错误，忽略即可 */
+        ESP_LOGI(TAG, "IP 模式: DHCP");
+        return;
     }
-    out[j] = 0;
-    return j;
+
+    esp_ip4_addr_t ip = {0};
+    if (esp_netif_str_to_ip4(s_static_ip, &ip) != ESP_OK) {
+        ESP_LOGW(TAG, "静态 IP 格式不对: %s，回退 DHCP", s_static_ip);
+        s_static_ip[0] = 0;
+        esp_netif_dhcpc_start(nif);
+        return;
+    }
+
+    /* 网关：把最后一段换成 1，例如 192.168.1.200 -> 192.168.1.1 */
+    char gw[16];
+    strncpy(gw, s_static_ip, sizeof(gw) - 1);
+    gw[sizeof(gw) - 1] = 0;
+    char *dot = strrchr(gw, '.');
+    if (dot) { dot[1] = '1'; dot[2] = 0; }
+
+    esp_netif_dhcpc_stop(nif);
+    esp_netif_ip_info_t info = {0};
+    info.ip = ip;
+    esp_netif_str_to_ip4("255.255.255.0", (esp_ip4_addr_t *)&info.netmask);
+    esp_netif_str_to_ip4(gw, (esp_ip4_addr_t *)&info.gw);
+
+    esp_err_t err = esp_netif_set_ip_info(nif, &info);
+    ESP_LOGI(TAG, "IP 模式: 静态 %s / 网关 %s -> %s",
+             s_static_ip, gw, err == ESP_OK ? "已生效" : esp_err_to_name(err));
+
+    esp_netif_dns_info_t dns = {0};
+    dns.ip.type = ESP_IPADDR_TYPE_V4;
+    dns.ip.u_addr.ip4.addr = info.gw.addr;
+    esp_netif_set_dns_info(nif, ESP_NETIF_DNS_MAIN, &dns);
+}
+
+/* 延迟切换网络：先让 HTTP 响应发出去，再动网卡。
+ * 换 SSID / 换静态 IP 都会重建这条件 TCP 连接，如果先切，
+ * 网页那边只会看到「保存失败」，实际上配置已经存好了。 */
+static void wifi_switch_task(void *arg)
+{
+    (void)arg;
+    vTaskDelay(pdMS_TO_TICKS(400));
+
+    s_sta_connected = false;
+    strcpy(s_ip_str, "0.0.0.0");
+
+    /* 这里不直接套静态 IP：换网络时不知道新网段，先按 DHCP 连上，
+     * 再由 IP_EVENT_STA_GOT_IP 里 same_subnet24 判断要不要切。
+     * 这样换到一个网段不同的 WiFi 时，静态 IP 只会「不生效」而不会导致失联。 */
+    s_static_applied = false;
+
+    if (s_has_config) {
+        wifi_config_t sta = {0};
+        strncpy((char *)sta.sta.ssid, s_ssid, sizeof(sta.sta.ssid) - 1);
+        strncpy((char *)sta.sta.password, s_pass, sizeof(sta.sta.password) - 1);
+        sta.sta.threshold.authmode = s_pass[0] ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
+        esp_wifi_set_mode(WIFI_MODE_APSTA);
+        esp_wifi_set_config(WIFI_IF_STA, &sta);
+    }
+
+    esp_wifi_disconnect();
+    vTaskDelay(pdMS_TO_TICKS(50));
+    esp_wifi_connect();
+    ESP_LOGI(TAG, "网络已切换: ssid=%s ip=%s，热点 " AP_SSID " 仍可用",
+             s_ssid, s_static_ip[0] ? s_static_ip : "DHCP");
+
+    vTaskDelete(NULL);
+}
+
+/* 比较两个点分地址的前三段是否相同（"192.168.1.119" 与 "192.168.1.200" -> true） */
+static bool same_subnet24(const char *a, const char *b)
+{
+    int dots = 0;
+    for (size_t i = 0; a[i] && b[i]; i++) {
+        if (a[i] != b[i]) return false;
+        if (a[i] == '.') {
+            if (++dots == 3) return true;
+        }
+    }
+    return false;
 }
 
 /* ---------------------------------------------------------------------------
- * WebSocket 发送
+ * WebSocket 多客户端广播
  * ------------------------------------------------------------------------- */
+static void ws_slot_del(int i)
+{
+    s_ws_fd[i] = -1;
+}
+
 static void ws_send_text(const char *s)
 {
-    if (!s_httpd || s_ws_fd < 0) return;
+    if (!s_httpd) return;
     xSemaphoreTake(s_ws_lock, portMAX_DELAY);
     httpd_ws_frame_t f = {
         .final = true, .type = HTTPD_WS_TYPE_TEXT,
         .payload = (uint8_t *)s, .len = strlen(s),
     };
-    httpd_ws_send_frame_async(s_httpd, s_ws_fd, &f);
+    for (int i = 0; i < WS_MAX_CLIENTS; i++) {
+        if (s_ws_fd[i] < 0) continue;
+        if (httpd_ws_send_frame_async(s_httpd, s_ws_fd[i], &f) != ESP_OK) {
+            ws_slot_del(i);            /* 对端已关，直接踢掉，避免反复报错 */
+        }
+    }
     xSemaphoreGive(s_ws_lock);
+}
+
+static void ws_slot_add(int fd)
+{
+    xSemaphoreTake(s_ws_lock, portMAX_DELAY);
+    for (int i = 0; i < WS_MAX_CLIENTS; i++) {
+        if (s_ws_fd[i] == fd) { xSemaphoreGive(s_ws_lock); return; }
+    }
+    for (int i = 0; i < WS_MAX_CLIENTS; i++) {
+        if (s_ws_fd[i] < 0) { s_ws_fd[i] = fd; break; }
+    }
+    xSemaphoreGive(s_ws_lock);
+}
+
+static int ws_client_count(void)
+{
+    int n = 0;
+    for (int i = 0; i < WS_MAX_CLIENTS; i++) if (s_ws_fd[i] >= 0) n++;
+    return n;
 }
 
 static void send_status(void)
 {
-    char buf[360];
+    char buf[620];
     snprintf(buf, sizeof(buf),
-             "{\"evt\":\"status\",\"connected\":true,\"relay\":%d,"
+             "{\"evt\":\"status\",\"connected\":true,\"relay\":%d,\"motor\":%d,"
              "\"fps\":%.1f,\"tmax\":%d,\"tmin\":%d,\"fpa\":%lu,"
              "\"w\":%d,\"h\":%d,\"dir\":%d,\"frames\":%lu,"
-             "\"ssid\":\"%s\",\"apikey\":%d}",
-             s_relay_on ? 1 : 0, s_last_fps,
+             "\"ssid\":\"%s\",\"ip\":\"%s\",\"wifi\":%d,\"key\":%d,\"ai\":%d}",
+             s_relay_on ? 1 : 0, s_motor, s_last_fps,
              (int)s_last_tmax, (int)s_last_tmin, (unsigned long)s_last_fpa,
              s_last_w, s_last_h, s_last_dir, (unsigned long)s_frames,
-             s_has_config ? s_ssid : "", s_apikey[0] ? 1 : 0);
+             s_has_config ? s_ssid : "", s_ip_str,
+             s_sta_connected ? 1 : 0, s_apikey[0] ? 1 : 0,
+             (s_sta_connected && s_apikey[0]) ? 1 : 0);
     ws_send_text(buf);
 }
 
 /* ---------------------------------------------------------------------------
- * 静态文件（从 SPIFFS 读）
+ * 静态文件
  * ------------------------------------------------------------------------- */
 static esp_err_t send_file(httpd_req_t *req, const char *path, const char *mime)
 {
@@ -194,24 +350,56 @@ static esp_err_t send_file(httpd_req_t *req, const char *path, const char *mime)
 
 static esp_err_t index_handler(httpd_req_t *req)
 {
-    /* 未配网时直接给配置页，避免用户对着监控页找不到配网入口 */
-    if (s_ap_only) {
-        httpd_resp_set_status(req, "302 Found");
-        httpd_resp_set_hdr(req, "Location", "/config");
-        httpd_resp_send(req, NULL, 0);
-        return ESP_OK;
-    }
     return send_file(req, PATH_INDEX, "text/html; charset=utf-8");
+}
+static esp_err_t control_handler(httpd_req_t *req)
+{
+    return send_file(req, PATH_CONTROL, "text/html; charset=utf-8");
 }
 static esp_err_t config_handler(httpd_req_t *req)
 {
     return send_file(req, PATH_CONFIG, "text/html; charset=utf-8");
 }
+static esp_err_t css_handler(httpd_req_t *req)
+{
+    return send_file(req, PATH_CSS, "text/css; charset=utf-8");
+}
+static esp_err_t js_handler(httpd_req_t *req)
+{
+    return send_file(req, PATH_JS, "application/javascript; charset=utf-8");
+}
 
-/* 保存配置 */
-/* ---- 轻量 JSON 字段提取（IDF 6.1 不带 cJSON，配网请求格式固定，无需完整解析器）----
- * 从 {"ssid":"xxx","password":"yyy"} 里取 key 对应的字符串值。
- * 支持 \" 与 \\ 两种转义；找不到返回 false。 */
+static esp_err_t favicon_handler(httpd_req_t *req)
+{
+    httpd_resp_set_status(req, "204 No Content");
+    httpd_resp_send(req, NULL, 0);
+    return ESP_OK;
+}
+
+/* 实时状态：配网页保存后靠它拿到设备新 IP */
+static esp_err_t api_status_get(httpd_req_t *req)
+{
+    char buf[520];
+    snprintf(buf, sizeof(buf),
+             "{\"sta\":%d,\"ip\":\"%s\",\"ssid\":\"%s\",\"wifi\":%d,"
+             "\"key\":%d,\"ai\":%d,\"host\":\"%s\",\"relay\":%d,\"motor\":%d,"
+             "\"fps\":%.1f,\"tmax\":%d,\"tmin\":%d,\"fpa\":%lu,"
+             "\"w\":%d,\"h\":%d,\"dir\":%d,\"frames\":%lu,\"sip\":\"%s\"}",
+             s_sta_connected ? 1 : 0, s_ip_str,
+             s_has_config ? s_ssid : "",
+             s_sta_connected ? 1 : 0, s_apikey[0] ? 1 : 0,
+             (s_sta_connected && s_apikey[0]) ? 1 : 0,
+             s_aihost, s_relay_on ? 1 : 0, s_motor,
+             s_last_fps, (int)s_last_tmax, (int)s_last_tmin,
+             (unsigned long)s_last_fpa, s_last_w, s_last_h, s_last_dir,
+             (unsigned long)s_frames, s_static_ip);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_sendstr(req, buf);
+    return ESP_OK;
+}
+
+/* ---- 轻量 JSON 字段提取（IDF 6.1 不带 cJSON）---- */
 static bool json_get_str(const char *js, const char *key, char *out, size_t out_sz)
 {
     char pat[64];
@@ -240,7 +428,7 @@ static bool json_get_str(const char *js, const char *key, char *out, size_t out_
 
 static esp_err_t api_config_post(httpd_req_t *req)
 {
-    char body[512];
+    char body[640];
     int len = req->content_len;
     if (len <= 0 || len >= (int)sizeof(body)) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad length");
@@ -254,38 +442,122 @@ static esp_err_t api_config_post(httpd_req_t *req)
     }
     body[got] = 0;
 
-    char ssid[64] = {0}, pass[80] = {0}, key[160] = {0};
-    if (!json_get_str(body, "ssid", ssid, sizeof(ssid)) || !ssid[0]) {
-        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "ssid required");
-        return ESP_FAIL;
-    }
-    if (!json_get_str(body, "password", pass, sizeof(pass))) pass[0] = 0;
-    if (!json_get_str(body, "api_key", key, sizeof(key)))  key[0]  = 0;
+    char ssid[64] = {0}, pass[80] = {0}, key[160] = {0}, host[80] = {0}, sip[24] = {0};
+    bool has_sip = false;
+    json_get_str(body, "ssid", ssid, sizeof(ssid));        /* 可留空：只改 Key */
+    json_get_str(body, "password", pass, sizeof(pass));
+    json_get_str(body, "api_key", key, sizeof(key));
+    json_get_str(body, "ai_host", host, sizeof(host));
+    has_sip = json_get_str(body, "static_ip", sip, sizeof(sip));   /* 空串 = 回到 DHCP */
 
-    if (strlen(ssid) > 32 || strlen(pass) > 64 || strlen(key) > 127) {
+    if (strlen(ssid) > 32 || strlen(pass) > 64 ||
+        strlen(key) > 127 || strlen(host) > 63 || strlen(sip) > 15) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "too long");
         return ESP_FAIL;
     }
+    if (sip[0]) {
+        esp_ip4_addr_t tmp = {0};
+        if (esp_netif_str_to_ip4(sip, &tmp) != ESP_OK) {
+            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad static ip");
+            return ESP_FAIL;
+        }
+        /* 只有「当前还是 DHCP」时校验网段：此时拿到的地址才是路由器真实网段。
+         * 如果当前已经是静态 IP，就不校验 —— 否则一旦填错网段，用户连改回来的机会都没有。 */
+        if (s_sta_connected && !s_static_ip[0] && strcmp(s_ip_str, "0.0.0.0") != 0) {
+            char cur[16];
+            strncpy(cur, s_ip_str, sizeof(cur) - 1);
+            cur[sizeof(cur) - 1] = 0;
+            char want[16];
+            strncpy(want, sip, sizeof(want) - 1);
+            want[sizeof(want) - 1] = 0;
+            char *c1 = strrchr(cur, '.');  if (c1) *c1 = 0;      /* 192.168.1 */
+            char *c2 = strrchr(want, '.'); if (c2) *c2 = 0;
+            if (strcmp(cur, want) != 0) {
+                httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
+                                    "static ip not in current subnet");
+                return ESP_FAIL;
+            }        }
+    }
+    if (!ssid[0] && !key[0] && !host[0] && !has_sip) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "nothing to save");
+        return ESP_FAIL;
+    }
 
-    esp_err_t err = cfg_save(ssid, pass, key);
+    /* 密码只在「换了 SSID」时才写：否则页面上密码框是空的（不回显），
+     * 一存就把已存密码清成空串，设备再也连不上路由器。
+     * 换 SSID 且密码留空 = 明确表示要连开放网络。 */
+    esp_err_t err = cfg_save(ssid[0] ? ssid : NULL,
+                             ssid[0] ? pass : NULL,
+                             key, host[0] ? host : NULL,
+                             has_sip ? sip : NULL);
     if (err != ESP_OK) {
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "nvs save failed");
         return ESP_FAIL;
     }
+
+    /* 更新内存副本（供 /api/status 回显、语音模块读取） */
+    if (ssid[0]) {
+        strncpy(s_ssid, ssid, sizeof(s_ssid) - 1);
+        s_ssid[sizeof(s_ssid) - 1] = 0;
+        strncpy(s_pass, pass, sizeof(s_pass) - 1);
+        s_pass[sizeof(s_pass) - 1] = 0;
+        s_has_config = true;
+    }
+    if (key[0]) {
+        strncpy(s_apikey, key, sizeof(s_apikey) - 1);
+        s_apikey[sizeof(s_apikey) - 1] = 0;
+    }
+    if (host[0]) {
+        strncpy(s_aihost, host, sizeof(s_aihost) - 1);
+        s_aihost[sizeof(s_aihost) - 1] = 0;
+    }
+    if (has_sip) {
+        strncpy(s_static_ip, sip, sizeof(s_static_ip) - 1);
+        s_static_ip[sizeof(s_static_ip) - 1] = 0;
+    }
+
+    /* 改了 WiFi 名或 IP 方式：先回响应，再交给后台任务切网络（否则这条连接会被切断） */
+    bool need_switch = (ssid[0] != 0) || has_sip;
+
     httpd_resp_set_type(req, "text/plain; charset=utf-8");
     httpd_resp_sendstr(req, "saved");
-    ESP_LOGI(TAG, "配置已保存: ssid=%s key=%s，1.5 秒后重启", ssid, key[0] ? "已设置" : "空");
+    ESP_LOGI(TAG, "配置已保存: ssid=%s key=%s host=%s sip=%s",
+             ssid[0] ? ssid : "(未改)", key[0] ? "已设置" : "(未改)", s_aihost,
+             s_static_ip[0] ? s_static_ip : "(DHCP)");
 
-    vTaskDelay(pdMS_TO_TICKS(1500));
-    esp_restart();
+    if (need_switch) {
+        xTaskCreate(wifi_switch_task, "wifi_switch", 3072, NULL, 4, NULL);
+    }
     return ESP_OK;
+}
+
+/* ---------------------------------------------------------------------------
+ * 命令执行：网页 / 语音共用一个入口
+ * ------------------------------------------------------------------------- */
+static void do_ack(const char *name, esp_err_t e, uint8_t result)
+{
+    bool ok = (e == ESP_OK && result == CMD_RESULT_OK);
+    char ack[110];
+    snprintf(ack, sizeof(ack), "{\"evt\":\"ack\",\"cmd\":\"%s\",\"result\":%d}",
+             name, ok ? 0 : 1);
+    ws_send_text(ack);
+}
+
+static bool exec_cmd(const char *name, uint8_t cmd, uint8_t arg)
+{
+    uint8_t result = 0xff;
+    esp_err_t e = cmd_link_send_arg(cmd, arg, &result);
+    do_ack(name, e, result);
+    return (e == ESP_OK && result == CMD_RESULT_OK);
 }
 
 /* WebSocket */
 static esp_err_t ws_handler(httpd_req_t *req)
 {
     if (req->method == HTTP_GET) {
-        ESP_LOGI(TAG, "WebSocket 握手");
+        int fd = httpd_req_to_sockfd(req);
+        ws_slot_add(fd);
+        ESP_LOGI(TAG, "WebSocket 握手 fd=%d（在线 %d）", fd, ws_client_count());
         return ESP_OK;
     }
 
@@ -294,31 +566,30 @@ static esp_err_t ws_handler(httpd_req_t *req)
     esp_err_t err = httpd_ws_recv_frame(req, &pkt, 0);
     if (err != ESP_OK) return err;
     if (pkt.len == 0) pkt.len = 1;
+    if (pkt.len > 256) pkt.len = 256;
     uint8_t *buf = calloc(1, pkt.len + 1);
     if (!buf) return ESP_ERR_NO_MEM;
     pkt.payload = buf;
     err = httpd_ws_recv_frame(req, &pkt, pkt.len);
     if (err != ESP_OK) { free(buf); return err; }
 
-    s_ws_fd = httpd_req_to_sockfd(req);
+    ws_slot_add(httpd_req_to_sockfd(req));
     char *txt = (char *)buf;
 
     if (strstr(txt, "relay_on")) {
-        uint8_t result = 0xff;
-        esp_err_t e = uart_link_send_cmd(LINK_CMD_RELAY_ON, &result);
-        if (e == ESP_OK && result == LINK_RESULT_OK) s_relay_on = true;
-        char ack[96];
-        snprintf(ack, sizeof(ack), "{\"evt\":\"ack\",\"cmd\":\"relay_on\",\"result\":%d}",
-                 (e == ESP_OK && result == 0) ? 0 : 1);
-        ws_send_text(ack);
+        if (exec_cmd("relay_on", CMD_RELAY_ON, 0)) s_relay_on = true;
     } else if (strstr(txt, "relay_off")) {
-        uint8_t result = 0xff;
-        esp_err_t e = uart_link_send_cmd(LINK_CMD_RELAY_OFF, &result);
-        if (e == ESP_OK && result == LINK_RESULT_OK) s_relay_on = false;
-        char ack[96];
-        snprintf(ack, sizeof(ack), "{\"evt\":\"ack\",\"cmd\":\"relay_off\",\"result\":%d}",
-                 (e == ESP_OK && result == 0) ? 0 : 1);
-        ws_send_text(ack);
+        if (exec_cmd("relay_off", CMD_RELAY_OFF, 0)) s_relay_on = false;
+    } else if (strstr(txt, "motor_fwd")) {
+        if (exec_cmd("motor_fwd", CMD_MOTOR_FWD, 0)) s_motor = 1;
+    } else if (strstr(txt, "motor_back")) {
+        if (exec_cmd("motor_back", CMD_MOTOR_BACK, 0)) s_motor = 2;
+    } else if (strstr(txt, "motor_left")) {
+        if (exec_cmd("motor_left", CMD_MOTOR_LEFT, 0)) s_motor = 3;
+    } else if (strstr(txt, "motor_right")) {
+        if (exec_cmd("motor_right", CMD_MOTOR_RIGHT, 0)) s_motor = 4;
+    } else if (strstr(txt, "motor_stop")) {
+        if (exec_cmd("motor_stop", CMD_MOTOR_STOP, 0)) s_motor = 0;
     } else if (strstr(txt, "status")) {
         send_status();
     }
@@ -329,15 +600,114 @@ static esp_err_t ws_handler(httpd_req_t *req)
 static httpd_uri_t uri_index = {
     .uri = "/", .method = HTTP_GET, .handler = index_handler, .user_ctx = NULL,
 };
+static httpd_uri_t uri_index_html = {
+    .uri = "/index.html", .method = HTTP_GET, .handler = index_handler, .user_ctx = NULL,
+};
+static httpd_uri_t uri_control = {
+    .uri = "/control", .method = HTTP_GET, .handler = control_handler, .user_ctx = NULL,
+};
+static httpd_uri_t uri_control_html = {
+    .uri = "/control.html", .method = HTTP_GET, .handler = control_handler, .user_ctx = NULL,
+};
 static httpd_uri_t uri_config = {
     .uri = "/config", .method = HTTP_GET, .handler = config_handler, .user_ctx = NULL,
+};
+static httpd_uri_t uri_config_html = {
+    .uri = "/config.html", .method = HTTP_GET, .handler = config_handler, .user_ctx = NULL,
+};
+static httpd_uri_t uri_css = {
+    .uri = "/style.css", .method = HTTP_GET, .handler = css_handler, .user_ctx = NULL,
+};
+static httpd_uri_t uri_js = {
+    .uri = "/mag.js", .method = HTTP_GET, .handler = js_handler, .user_ctx = NULL,
+};
+static httpd_uri_t uri_favicon = {
+    .uri = "/favicon.ico", .method = HTTP_GET, .handler = favicon_handler, .user_ctx = NULL,
 };
 static httpd_uri_t uri_api_cfg = {
     .uri = "/api/config", .method = HTTP_POST, .handler = api_config_post, .user_ctx = NULL,
 };
+static httpd_uri_t uri_api_status = {
+    .uri = "/api/status", .method = HTTP_GET, .handler = api_status_get, .user_ctx = NULL,
+};
 static httpd_uri_t uri_ws = {
     .uri = WS_URI, .method = HTTP_GET, .handler = ws_handler, .user_ctx = NULL,
     .is_websocket = true, .handle_ws_control_frames = true,
+};
+
+/* ---- 最近一帧：原始 8bit 索引，尺寸/方向/序号走响应头 ---- */
+static esp_err_t frame_raw_handler(httpd_req_t *req)
+{
+    /* 注意：httpd_resp_set_hdr 只保存指针，不拷贝内容，
+     * 所以每个头必须有独立的缓冲区，否则四个头会指向同一块内存。 */
+    char hw[8], hh[8], hd[8], hs[12];
+    uint16_t w = s_fr_w, h = s_fr_h;
+
+    snprintf(hw, sizeof hw, "%u", (unsigned)w);
+    snprintf(hh, sizeof hh, "%u", (unsigned)h);
+    snprintf(hd, sizeof hd, "%u", (unsigned)s_fr_dir);
+    snprintf(hs, sizeof hs, "%u", (unsigned)s_fr_seq);
+
+    httpd_resp_set_type(req, "application/octet-stream");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_set_hdr(req, "X-W", hw);
+    httpd_resp_set_hdr(req, "X-H", hh);
+    httpd_resp_set_hdr(req, "X-Dir", hd);
+    httpd_resp_set_hdr(req, "X-Seq", hs);
+    return httpd_resp_send(req, (const char *)s_frame_buf, (ssize_t)((uint32_t)w * h));
+}
+
+/* ---- 兜底：旧地址重定向，其余给一页带链接和本机 IP 的 404 ---- */
+static esp_err_t fallback_handler(httpd_req_t *req)
+{
+    static const struct { const char *from, *to; } redir[] = {
+        { "/index.htm",   "/" },
+        { "/home",        "/" },
+        { "/main",        "/" },
+        { "/ctl",         "/control" },
+        { "/cfg",         "/config" },
+        { "/settings",    "/config" },
+        { "/status",      "/api/status" },
+        { "/ws/",         "/ws" },
+    };
+
+    for (size_t i = 0; i < sizeof(redir) / sizeof(redir[0]); i++) {
+        if (strcmp(req->uri, redir[i].from) == 0) {
+            httpd_resp_set_status(req, "302 Found");
+            httpd_resp_set_hdr(req, "Location", redir[i].to);
+            return httpd_resp_send(req, NULL, 0);
+        }
+    }
+
+    /* 手机 / 笔记本的系统「联网探测」地址：一律 302 回主页。
+     * 连上 MAG160-Setup 热点时，系统探针被这样答复就会自动弹出配置页，
+     * 不用自己手敲 192.168.4.1。 */
+    static const char *probe[] = {
+        "/generate_204", "/gen_204", "/hotspot-detect.html",
+        "/connecttest.txt", "/redirect", "/ncsi.txt",
+        "/canonical.html", "/success.txt", "/captiveportal",
+    };
+    for (size_t i = 0; i < sizeof(probe) / sizeof(probe[0]); i++) {
+        if (strcmp(req->uri, probe[i]) == 0) {
+            httpd_resp_set_status(req, "302 Found");
+            httpd_resp_set_hdr(req, "Location", "/");
+            return httpd_resp_send(req, NULL, 0);
+        }
+    }
+
+    /* 其余未知路径：直接回主页（200）。
+     * 原来这里给的是 404 页面 —— 手机上很容易撞上（书签存了 /index.html、
+     * 浏览器自动补路径、系统探针等），用户看到的就是「网站打不开」。
+     * 设备只有 3 个页面，未知路径回主页比报错有用得多。 */
+    ESP_LOGI(TAG, "未知路径 %s -> 回主页", req->uri);
+    return index_handler(req);
+}
+
+static httpd_uri_t uri_frame = {
+    .uri = "/frame.raw", .method = HTTP_GET, .handler = frame_raw_handler, .user_ctx = NULL,
+};
+static httpd_uri_t uri_fallback = {
+    .uri = "/*", .method = HTTP_GET, .handler = fallback_handler, .user_ctx = NULL,
 };
 
 static void start_http(void)
@@ -347,17 +717,31 @@ static void start_http(void)
     cfg.uri_match_fn = httpd_uri_match_wildcard;
     cfg.stack_size = 6144;
     cfg.lru_purge_enable = true;
+    cfg.max_open_sockets = 7;      /* 多页面 + 状态轮询，别把连接数卡死 */
+    cfg.max_uri_handlers  = 16;    /* 默认只有 8 个！这里注册了 14 条，超了会静默失败 */
+    cfg.recv_wait_timeout = 8;
+    cfg.send_wait_timeout = 8;
 
     esp_err_t err = httpd_start(&s_httpd, &cfg);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "httpd_start: %s", esp_err_to_name(err));
         return;
     }
-    httpd_register_uri_handler(s_httpd, &uri_index);
-    httpd_register_uri_handler(s_httpd, &uri_config);
-    httpd_register_uri_handler(s_httpd, &uri_api_cfg);
-    httpd_register_uri_handler(s_httpd, &uri_ws);
-    ESP_LOGI(TAG, "网页服务已启动: 端口 %d", HTTP_PORT);
+
+    /* 每条都检查返回值，注册不上直接打名字，免得又踩“静默失败” */
+    const httpd_uri_t *uris[] = {
+        &uri_index, &uri_index_html, &uri_control, &uri_control_html,
+        &uri_config, &uri_config_html, &uri_css, &uri_js,
+        &uri_favicon, &uri_api_cfg, &uri_api_status, &uri_ws,
+        &uri_frame, &uri_fallback,          /* 兜底必须放最后 */
+    };
+    for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); i++) {
+        err = httpd_register_uri_handler(s_httpd, uris[i]);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "注册失败 %s : %s", uris[i]->uri, esp_err_to_name(err));
+        }
+    }
+    ESP_LOGI(TAG, "网页服务已启动: 端口 %d（/ /control /config /ws）", HTTP_PORT);
 }
 
 /* ---------------------------------------------------------------------------
@@ -368,16 +752,38 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
         esp_wifi_connect();
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
+        s_sta_connected = false;
+        strcpy(s_ip_str, "0.0.0.0");
         ESP_LOGW(TAG, "WiFi 断开，3 秒后重试（热点 " AP_SSID " 仍可用）");
-        s_ws_fd = -1;
+        xSemaphoreTake(s_ws_lock, portMAX_DELAY);
+        for (int i = 0; i < WS_MAX_CLIENTS; i++) s_ws_fd[i] = -1;
+        xSemaphoreGive(s_ws_lock);
         vTaskDelay(pdMS_TO_TICKS(3000));
         esp_wifi_connect();
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_AP_STACONNECTED) {
-        ESP_LOGI(TAG, "有设备连入配置热点，可打开 http://192.168.4.1/config");
+        ESP_LOGI(TAG, "有设备连入配置热点，可打开 http://192.168.4.1/");
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t *e = (ip_event_got_ip_t *)data;
+        snprintf(s_ip_str, sizeof(s_ip_str), IPSTR, IP2STR(&e->ip_info.ip));
+        s_sta_connected = true;
         ESP_LOGI(TAG, "WiFi 已连接, IP=" IPSTR "  打开 http://" IPSTR "/",
                  IP2STR(&e->ip_info.ip), IP2STR(&e->ip_info.ip));
+
+        /* 开机路径：先拿 DHCP 地址，确认和配置的静态 IP 同网段后才切过去。
+         * 静态 IP 填错网段时这样只会「不生效」，不会把设备直接变成不可达。 */
+        if (s_static_ip[0] && !s_static_applied) {
+            if (same_subnet24(s_ip_str, s_static_ip)) {
+                s_static_applied = true;
+                wifi_apply_ip();
+                strncpy(s_ip_str, s_static_ip, sizeof(s_ip_str) - 1);
+                s_ip_str[sizeof(s_ip_str) - 1] = 0;
+                ESP_LOGI(TAG, "已切到静态 IP %s（热点 " AP_SSID " 仍可用）", s_static_ip);
+            } else {
+                s_static_applied = true;      /* 不再重试，静默保留 DHCP */
+                ESP_LOGW(TAG, "静态 IP %s 与当前网段 %s 不一致，继续用 DHCP",
+                         s_static_ip, s_ip_str);
+            }
+        }
     }
 }
 
@@ -389,7 +795,7 @@ static esp_err_t mount_spiffs(void)
     esp_vfs_spiffs_conf_t cfg = {
         .base_path = SPIFFS_MOUNT,
         .partition_label = "storage",
-        .max_files = 4,
+        .max_files = 6,
         .format_if_mount_failed = true,
     };
     esp_err_t err = esp_vfs_spiffs_register(&cfg);
@@ -406,17 +812,15 @@ static esp_err_t mount_spiffs(void)
 esp_err_t web_monitor_start(void)
 {
     s_ws_lock = xSemaphoreCreateMutex();
+    for (int i = 0; i < WS_MAX_CLIENTS; i++) s_ws_fd[i] = -1;
 
-    /* 文件系统（网页） */
     ESP_ERROR_CHECK(mount_spiffs());
 
-    /* 读配置 */
     s_has_config = cfg_load();
-    ESP_LOGI(TAG, "配置: ssid=%s, apikey=%s",
+    ESP_LOGI(TAG, "配置: ssid=%s, apikey=%s, aihost=%s",
              s_has_config ? s_ssid : "(未配置)",
-             s_apikey[0] ? "已设置" : "未设置");
+             s_apikey[0] ? "已设置" : "未设置", s_aihost);
 
-    /* 网络栈 */
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
     esp_netif_create_default_wifi_sta();
@@ -438,7 +842,6 @@ esp_err_t web_monitor_start(void)
     ap.ap.authmode = WIFI_AUTH_WPA2_PSK;
 
     if (s_has_config) {
-        /* 有配置：APSTA —— 一边连目标 WiFi，一边保留热点兜底 */
         wifi_config_t sta = {0};
         strncpy((char *)sta.sta.ssid, s_ssid, sizeof(sta.sta.ssid) - 1);
         strncpy((char *)sta.sta.password, s_pass, sizeof(sta.sta.password) - 1);
@@ -446,10 +849,10 @@ esp_err_t web_monitor_start(void)
         ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_APSTA));
         ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &ap));
         ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &sta));
+        /* 静态 IP 必须在 wifi_start 之后、拿到 IP 之前写进 netif；
+         * 这里放 wifi_start 后面（下面一行），见 wifi_apply_ip() 注释 */
         ESP_LOGI(TAG, "尝试连接 WiFi: %s（热点 " AP_SSID " 同时可用）", s_ssid);
     } else {
-        /* 无配置：纯热点，等用户配网 */
-        s_ap_only = true;
         ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_AP));
         ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &ap));
         ESP_LOGI(TAG, "未配置 WiFi。请连接热点 \"%s\"（密码 %s）后打开 http://192.168.4.1/",
@@ -457,8 +860,71 @@ esp_err_t web_monitor_start(void)
     }
     ESP_ERROR_CHECK(esp_wifi_start());
 
+    /* 静态 IP 不在这里直接套用：先让 DHCP 连上，拿到真实网段后再确认
+     * （见 IP_EVENT_STA_GOT_IP 里的 same_subnet24 判断）。
+     * 这样静态 IP 填错网段只会「不生效」，不会把设备变成连不上的状态。 */
+
+#if WEB_USE_MDNS
+    /* 手机接回家里的 WiFi 后，路由器给的 IP 每台设备都不同、还可能变；
+     * 用 mDNS 固定域名，手机浏览器直接开 http://mag160.local/ 就行。 */
+    if (mdns_init() == ESP_OK) {
+        mdns_hostname_set("mag160");
+        mdns_instance_name_set("MAG160 热像检验台");
+        mdns_service_add(NULL, "_http", "_tcp", 80, NULL, 0);
+        ESP_LOGI(TAG, "mDNS 就绪：http://mag160.local/");
+    } else {
+        ESP_LOGW(TAG, "mDNS 启动失败，请用 IP 或热点地址访问");
+    }
+#endif
+
     start_http();
     return ESP_OK;
+}
+
+/* ---------------------------------------------------------------------------
+ * 对外小接口
+ * ------------------------------------------------------------------------- */
+bool web_monitor_wifi_connected(void)
+{
+    return s_sta_connected;
+}
+
+bool web_monitor_ai_configured(void)
+{
+    return s_apikey[0] != 0;
+}
+
+const char *web_monitor_api_key(void)
+{
+    return s_apikey;
+}
+
+const char *web_monitor_ai_host(void)
+{
+    return s_aihost[0] ? s_aihost : AI_HOST_DEFAULT;
+}
+
+/* 简易转义：只处理 " 与 \ ，中文 UTF-8 直接透传 */
+static size_t json_escape(const char *in, char *out, size_t cap)
+{
+    size_t j = 0;
+    for (size_t i = 0; in[i] && j + 2 < cap; i++) {
+        if (in[i] == '"' || in[i] == '\\') out[j++] = '\\';
+        out[j++] = in[i];
+    }
+    out[j] = 0;
+    return j;
+}
+
+void web_monitor_push_voice(const char *text, const char *cmd, int ok)
+{
+    char esc[200];
+    json_escape(text ? text : "", esc, sizeof(esc));
+    char buf[300];
+    snprintf(buf, sizeof(buf),
+             "{\"evt\":\"voice\",\"text\":\"%s\",\"cmd\":\"%s\",\"ok\":%d}",
+             esc, cmd ? cmd : "", ok ? 1 : 0);
+    ws_send_text(buf);
 }
 
 /* ---------------------------------------------------------------------------
@@ -473,23 +939,11 @@ void web_monitor_push_frame(const uint8_t *idx, uint8_t dir,
     s_last_fps = fps; s_last_dir = dir; s_last_w = w; s_last_h = h;
     s_frames++;
 
-    if (s_ws_fd < 0 || !s_httpd) return;
-
-    int n = w * h;
-    int blen = ((n + 2) / 3) * 4;
-    char *b64 = malloc(blen + 1);
-    if (!b64) return;
-    b64_encode(idx, n, b64);
-
-    int cap = blen + 180;
-    char *msg = malloc(cap);
-    if (!msg) { free(b64); return; }
-    snprintf(msg, cap,
-             "{\"evt\":\"frame\",\"w\":%d,\"h\":%d,\"dir\":%d,"
-             "\"fps\":%.1f,\"tmax\":%d,\"tmin\":%d,\"fpa\":%lu,\"data\":\"%s\"}",
-             w, h, dir, fps, (int)tmax, (int)tmin, (unsigned long)fpa, b64);
-    ws_send_text(msg);
-    free(msg); free(b64);
+    uint32_t n = (uint32_t)w * (uint32_t)h;
+    if (n > sizeof(s_frame_buf)) n = sizeof(s_frame_buf);
+    memcpy(s_frame_buf, idx, n);
+    s_fr_w = w; s_fr_h = h; s_fr_dir = dir;
+    s_fr_seq++;
 }
 
 /* ---------------------------------------------------------------------------

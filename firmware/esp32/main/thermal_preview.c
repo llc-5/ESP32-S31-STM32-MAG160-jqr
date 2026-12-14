@@ -168,7 +168,7 @@ static uint32_t *s_ffc_sum;    /* 参考帧累加       */
 static uint8_t  *s_idx;        /* 160×120 索引图（已镜像） */
 static uint8_t  *s_rot;        /* 按方向旋转后的输出图 */
 static uint16_t *s_hist;
-static uint8_t  *s_pkt;        /* 165 字节发送包   */
+/* 发送包缓冲改为整帧连续大缓冲 s_tx_frame（见 th_send_frame 上方） */
 
 static uint32_t s_fpa_raw = 25000;
 static bool     s_temp_ready;
@@ -669,48 +669,71 @@ static uint8_t th_key_scan(void)
 
 /* ---------------- UART 链路（原 SPI 链路的唯一改动点）---------------- */
 
+/* 整帧打包缓冲：最多 160 行 × 166 B = 26560 B。
+ * dir 1/3 时每行只有 126 B，实际用 20160 B；不再用 0 补齐，省 25% 带宽。 */
+static uint8_t s_tx_frame[LINK_PKT_BYTES_MAX * LINK_PIX_W];
+
+/* true = 对端 STM32 还是旧固件（1.5Mbps + 固定 166B 补零包） */
+static bool s_link_legacy;
+
 static esp_err_t th_link_init(void)
 {
-    return uart_link_init();
-}
+    esp_err_t err = uart_link_init();
+    if (err != ESP_OK) return err;
 
-/* 发一整包：填 166B → UART 发出（包间留 IDLE 间隔给 STM32 分包）。
- * dir=1/3 时只有前 120 字节有效，其余补 0，保证包长固定。
- * 整包异或==0 的判据与 STM32 端逐字一致。 */
-static esp_err_t th_send_pkt(uint8_t frame_id, uint8_t row, uint8_t dir,
-                             const uint8_t *idx_row, uint16_t row_bytes)
-{
-    uint8_t xr = (uint8_t)(LINK_MAGIC1 ^ LINK_MAGIC2 ^ frame_id ^ row ^ dir);
+    /* 自动探测对端速率：两档各试一次并分别打日志（先 1.5M 再 3M，
+     * 这样能确认到底是哪一档在应答，避免"3M 貌似通其实是误判"）。 */
+    uint32_t ok_legacy = uart_link_probe(LINK_UART_BAUD_LEGACY);
+    uint32_t ok_modern = uart_link_probe(LINK_UART_BAUD);
+    ESP_LOGI(TAG, "速率探测: 1.5M=%s  3M=%s",
+             ok_legacy ? "ACK" : "no-ack", ok_modern ? "ACK" : "no-ack");
 
-    s_pkt[0] = LINK_MAGIC1;
-    s_pkt[1] = LINK_MAGIC2;
-    s_pkt[2] = frame_id;
-    s_pkt[3] = row;
-    s_pkt[4] = dir;
-
-    for (int i = 0; i < (int)LINK_ROW_BYTES; i++) {
-        uint8_t v = (i < (int)row_bytes) ? idx_row[i] : 0;
-        s_pkt[LINK_HDR_BYTES + i] = v;
-        xr ^= v;
+    if (ok_modern) {
+        s_link_legacy = false;
+        ESP_LOGI(TAG, "使用 3Mbps + 变长包（STM32 新固件）");
+    } else if (ok_legacy) {
+        s_link_legacy = true;
+        memset(s_tx_frame, 0, sizeof(s_tx_frame));   /* 旧协议要靠补 0 撑到 166B */
+        ESP_LOGW(TAG, "使用 1.5Mbps + 166B 定长包（STM32 旧固件）");
+    } else {
+        /* 两边都不应答：按 3M 继续发，日志留证据 */
+        uart_link_set_baud(LINK_UART_BAUD);
+        ESP_LOGE(TAG, "对端在 3M/1.5M 都不应答：请检查 ESP32 IO38->PA10、"
+                      "IO43<-PA9 与共地");
     }
-    s_pkt[5] = xr;
-
-    return uart_link_send_image(s_pkt, LINK_PKT_BYTES);
+    return ESP_OK;
 }
 
-/* 按方向发一整帧。dir 0/2 是 120 行 × 160 字节，dir 1/3 是 160 行 × 120 字节 */
+
+/* 按方向把一整帧打成连续包，一次灌给 UART。
+ * 新固件：包长 = 6 + 行宽（dir 1/3 是 126，dir 0/2 是 166）。
+ * 旧固件：一律 166B，旋转行补 0 撑满（s_link_legacy）。
+ * 异或只算有效行字节，补 0 不改变结果，所以两种模式异或值完全一样。 */
 static esp_err_t th_send_frame(uint8_t frame_id, uint8_t dir, const uint8_t *buf)
 {
     bool rot = (dir == LINK_DIR_90 || dir == LINK_DIR_270);
-    uint16_t rows = rot ? LINK_PIX_W : LINK_PIX_H;      /* 160 / 120 */
-    uint16_t rb   = rot ? LINK_PIX_H : LINK_PIX_W;      /* 120 / 160 */
+    uint16_t rows  = (uint16_t)(rot ? LINK_PIX_W : LINK_PIX_H);   /* 160 / 120 */
+    uint16_t rb    = (uint16_t)(rot ? LINK_PIX_H : LINK_PIX_W);   /* 120 / 160 */
+    uint16_t pklen = s_link_legacy ? (uint16_t)LINK_PKT_BYTES : (uint16_t)LINK_PKT_LEN(dir);
+    uint32_t off   = 0;
 
     for (uint16_t row = 0; row < rows; row++) {
-        esp_err_t err = th_send_pkt(frame_id, (uint8_t)row, dir,
-                                    buf + (uint32_t)row * rb, rb);
-        if (err != ESP_OK) return err;
+        uint8_t *p = s_tx_frame + off;
+        const uint8_t *src = buf + (uint32_t)row * rb;
+        uint8_t xr = (uint8_t)(LINK_MAGIC1 ^ LINK_MAGIC2 ^ frame_id ^ (uint8_t)row ^ dir);
+
+        p[0] = LINK_MAGIC1;
+        p[1] = LINK_MAGIC2;
+        p[2] = frame_id;
+        p[3] = (uint8_t)row;
+        p[4] = dir;
+        memcpy(p + LINK_HDR_BYTES, src, rb);
+        for (uint16_t i = 0; i < rb; i++) xr ^= src[i];
+        p[5] = xr;
+
+        off += pklen;
     }
-    return ESP_OK;
+    return uart_link_send_frame(s_tx_frame, off);
 }
 
 /* ---------------- USB transfer 封装 ---------------- */
@@ -1267,7 +1290,7 @@ esp_err_t thermal_run(void)
 
     /* ---- 缓冲分配 ----
      *
-     * s_pkt 是 UART 发送缓冲，放内部 RAM 以获得稳定访问。
+     * s_tx_frame 是整帧连续发送缓冲（26.5KB，静态区，无需再分配）。
      * s_idx 是每包被逐字节读取的源，也放内部 RAM，避免 PSRAM 随机读的开销。
      * 其余大缓冲（raw/corr/ffc）只在 CPU 里整块处理，放 PSRAM 即可。 */
     s_raw     = th_alloc(sizeof(uint16_t) * IMG_PIXELS);
@@ -1277,11 +1300,10 @@ esp_err_t thermal_run(void)
     s_hist    = th_alloc(sizeof(uint16_t) * HIST_BUCKETS);
 
     s_idx = heap_caps_malloc(IMG_PIXELS, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    s_pkt = heap_caps_malloc(LINK_PKT_BYTES, MALLOC_CAP_DMA);
     s_rot = th_alloc(IMG_PIXELS);          /* 旋转结果，CPU 访问，放 PSRAM 即可 */
 
     if (!s_raw || !s_corr || !s_ffc_ref || !s_ffc_sum || !s_hist ||
-        !s_idx || !s_pkt || !s_rot) {
+        !s_idx || !s_rot) {
         ESP_LOGE(TAG, "内存分配失败");
         return ESP_ERR_NO_MEM;
     }
@@ -1380,7 +1402,7 @@ esp_err_t thermal_run(void)
             ESP_LOGI(TAG, "按键：显示方向 -> %d°", dir * 90);
         }
 
-        /* 3. 有新帧就生成索引、旋转、发出去 */
+        /* 3. 有新帧就生成索引、旋转、推网页、发串口 */
         if (ctx->frame_ready) {
             ctx->frame_ready = false;
 
@@ -1389,6 +1411,23 @@ esp_err_t thermal_run(void)
             th_rotate(dir);
 
             frame_id++;
+
+            /* 方案1：网页推送提到发串口之前。
+             * 以前是发完 66ms 的串口再推网页，网页被链路拖着；
+             * 现在每帧一生成就先交给网页（只是一次 19.2KB memcpy），
+             * 串口发送在它后面，不影响网页刷新节奏。 */
+            {
+                int64_t ms = (esp_timer_get_time() - t0) / 1000;
+                float fps = ms > 0 ? (float)sent * 1000.0f / (float)ms : 0.0f;
+                bool rot90 = (dir == LINK_DIR_90 || dir == LINK_DIR_270);
+                uint16_t fw = rot90 ? LINK_PIX_H : LINK_PIX_W;
+                uint16_t fh = rot90 ? LINK_PIX_W : LINK_PIX_H;
+                web_monitor_push_frame(s_rot, dir, fw, fh,
+                                       s_pt_max.valid ? s_pt_max.mc : 0,
+                                       s_pt_min.valid ? s_pt_min.mc : 0,
+                                       s_fpa_raw, fps);
+            }
+
             int64_t ts = esp_timer_get_time();
             err = th_send_frame(frame_id, dir, s_rot);
             int64_t te = esp_timer_get_time();
@@ -1397,25 +1436,12 @@ esp_err_t thermal_run(void)
                          esp_err_to_name(err));
             } else {
                 sent++;
-                /* 网页推送：发帧成功后把旋转后的索引图 + 极值 + 帧率送给网页。
-                 * 与 UART 链路解耦——网页是监控用，STM32 屏才是主显示。 */
-                {
-                    int64_t ms = (esp_timer_get_time() - t0) / 1000;
-                    float fps = ms > 0 ? (float)sent * 1000.0f / (float)ms : 0.0f;
-                    /* 旋转后宽高互换：dir 1/3 是 120×160，其余 160×120 */
-                    bool rot90 = (dir == LINK_DIR_90 || dir == LINK_DIR_270);
-                    uint16_t fw = rot90 ? LINK_PIX_H : LINK_PIX_W;
-                    uint16_t fh = rot90 ? LINK_PIX_W : LINK_PIX_H;
-                    web_monitor_push_frame(s_rot, dir, fw, fh,
-                                           s_pt_max.valid ? s_pt_max.mc : 0,
-                                           s_pt_min.valid ? s_pt_min.mc : 0,
-                                           s_fpa_raw, fps);
-                }
                 if (sent == 1) {
                     ESP_LOGI(TAG, "第一帧已送达 STM32（%u 行 × %u 字节，耗时 %lld ms）",
-                             LINK_PIX_H, LINK_PKT_BYTES, (long long)((te - ts) / 1000));
+                             (unsigned)LINK_ROWS(dir), (unsigned)LINK_PKT_LEN(dir),
+                             (long long)((te - ts) / 1000));
                 }
-                if ((sent % 15u) == 0u) {
+                if ((sent % 30u) == 0u) {
                     int64_t ms = (esp_timer_get_time() - t0) / 1000;
                     ESP_LOGI(TAG, "已发 %" PRIu32 " 帧 / %lld ms  ≈ %.1f fps，单帧 %lld ms",
                              sent, (long long)ms,
@@ -1426,6 +1452,13 @@ esp_err_t thermal_run(void)
         } else {
             vTaskDelay(1);
         }
+
+        /* 每 3 帧让出 1 个 tick（10ms）给 WiFi / httpd / 空闲任务。
+         * 这个任务优先级 6，整帧 20KB 连续写 UART 时一直占着 CPU0，
+         * httpd（优先级 5）和 IDLE0 抢不到时间：网页请求会转圈，
+         * IDLE0 还会每 5s 被任务看门狗点名（task_wdt: CPU 0: thermal）。
+         * 66ms 一帧 + 每 3 帧 10ms ≈ 69ms/帧，仍能保持 ~14fps，几乎无损。 */
+        if ((sent % 3u) == 0u) vTaskDelay(1);
 
         /* 心跳：每 300 轮打一次，用来判断主循环是否还活着 */
         {

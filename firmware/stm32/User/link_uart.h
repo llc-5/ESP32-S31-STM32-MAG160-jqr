@@ -59,9 +59,19 @@
 /* 源画幅 160×120（热成像原生分辨率） */
 #define LINK_PIX_W        160u
 #define LINK_PIX_H        120u
-#define LINK_ROW_BYTES    160u
+#define LINK_ROW_BYTES    160u    /* dir 0/2：每行 160 字节 */
+#define LINK_ROW_BYTES_ROT 120u   /* dir 1/3：每行 120 字节（旋转后只有 120 列） */
 #define LINK_HDR_BYTES    6u
-#define LINK_PKT_BYTES    (LINK_HDR_BYTES + LINK_ROW_BYTES)  /* 166 */
+#define LINK_PKT_BYTES    (LINK_HDR_BYTES + LINK_ROW_BYTES)  /* 166，非旋转时的包长 */
+#define LINK_PKT_BYTES_MAX LINK_PKT_BYTES
+
+/* 包长随方向变（与 ESP32 侧逐字一致）：
+ *   dir 0/2：6+160 = 166 B/行 × 120 行 = 19920 B
+ *   dir 1/3：6+120 = 126 B/行 × 160 行 = 20160 B
+ * 两端都在「第 4 字节 dir 到手」后算包长，异或只算实际长度。 */
+#define LINK_PKT_LEN(dir_) (LINK_HDR_BYTES + \
+        (((dir_) == LINK_DIR_90 || (dir_) == LINK_DIR_270) ? LINK_ROW_BYTES_ROT : LINK_ROW_BYTES))
+#define LINK_ROWS(dir_)    ((((dir_) == LINK_DIR_90 || (dir_) == LINK_DIR_270) ? LINK_PIX_W : LINK_PIX_H))
 
 /* 显示方向：按键循环切换
  *   dir 0：原样      160×120 → 160×120 @ (40,70)
@@ -111,7 +121,7 @@
 #define LINK_DISP_Y1      40u
 
 /* 物理层 */
-#define LINK_UART_BAUD    1500000UL
+#define LINK_UART_BAUD    3000000UL     /* 方案2：1.5M -> 3M，72MHz/3M = BRR 0x18 */
 #define LINK_UART_DATA    8u
 #define LINK_UART_STOP    1u
 #define LINK_UART_PARITY  0u

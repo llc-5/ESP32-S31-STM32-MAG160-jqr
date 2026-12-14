@@ -79,3 +79,10 @@ Desktop.ini
 
 # Word 生成产物（交付物单独放仓库顶层 docs/）
 docs/output/
+
+# 16MB 版全量重编译用的独立 build 目录
+build_check/
+
+# 网页版固件用的独立 build 目录（构建产物不入库）
+build_web/
+
