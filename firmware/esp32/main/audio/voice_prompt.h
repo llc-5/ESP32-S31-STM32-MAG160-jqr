@@ -1,7 +1,7 @@
 /* 语音提示音（预生成 PCM，存 flash 常量区，不占 RAM）
  *
- * VOICE_CFG_DONE：Windows TTS「配置完成咯」，16kHz / 16bit / 单声道，
- *                 含前后各 50ms 静音，增益 0.75。由 voice_prompt.c 自动生成。
+ *  # VOICE_CFG_DONE（配置完成咯，34800 样本 / 2.17 秒）
+ *  # VOICE_GOOD_MORNING（早上好，29346 样本 / 1.83 秒）
  */
 
 #ifndef VOICE_PROMPT_H
@@ -15,6 +15,8 @@ extern "C" {
 
 extern const int16_t VOICE_CFG_DONE[];
 extern const unsigned VOICE_CFG_DONE_SAMPLES;   /* 单声道样本数 */
+extern const int16_t VOICE_GOOD_MORNING[];
+extern const unsigned VOICE_GOOD_MORNING_SAMPLES;   /* 单声道样本数 */
 
 #ifdef __cplusplus
 }

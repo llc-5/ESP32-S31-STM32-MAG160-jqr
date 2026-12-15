@@ -27,6 +27,17 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdarg.h>
+#include <ctype.h>
+#include <stdlib.h>
+#include <time.h>
+
+#include "lwip/sockets.h"
+#include "lwip/netdb.h"
+#include "esp_timer.h"
+#include "esp_heap_caps.h"
+#include "esp_tls.h"
+#include "esp_crt_bundle.h"
+#include "esp_sntp.h"
 #include <stdlib.h>
 
 #include "esp_err.h"
@@ -115,6 +126,7 @@ static char s_apikey[128];
 static char s_aihost[64];
 static char s_static_ip[16];       /* 空串 = DHCP；填了就是固定地址（如 192.168.1.200） */
 static bool s_static_applied;      /* 本次上电是否已经切到静态 IP（避免反复切） */
+static bool s_sntp_started;        /* SNTP 只启动一次 */
 static bool s_has_config;
 
 /* STA 实时状态 */
@@ -661,6 +673,178 @@ static esp_err_t ws_handler(httpd_req_t *req)
     return ESP_OK;
 }
 
+/* 手动跑一轮 AI 对话：/api/ai?q=你好
+ * 不经过麦克风，直接测「LLM 回答 + TTS 播报」这段链路，用来判断到底是
+ * 识别（听）坏了还是播报（说）坏了。不带 q 时用一句固定的测试语。 */
+static esp_err_t api_ai_get(httpd_req_t *req)
+{
+    char q[160] = "";
+    size_t qlen = httpd_req_get_url_query_len(req) + 1;
+    bool started = false;
+
+    if (qlen > 1 && qlen < 256) {
+        char *qs = malloc(qlen);
+        if (qs) {
+            if (httpd_req_get_url_query_str(req, qs, qlen) == ESP_OK) {
+                char v[160];
+                if (httpd_query_key_value(qs, "q", v, sizeof(v)) == ESP_OK) {
+                    /* URL 里是 UTF-8 百分号编码，网页那边用 encodeURIComponent 发过来 */
+                    size_t o = 0;
+                    for (size_t i = 0; v[i] && o + 1 < sizeof(q); i++) {
+                        if (v[i] == '%' && isxdigit((unsigned char)v[i + 1]) &&
+                            isxdigit((unsigned char)v[i + 2])) {
+                            char h[3] = { v[i + 1], v[i + 2], 0 };
+                            q[o++] = (char)strtol(h, NULL, 16);
+                            i += 2;
+                        } else if (v[i] == '+') {
+                            q[o++] = ' ';
+                        } else {
+                            q[o++] = v[i];
+                        }
+                    }
+                    q[o] = 0;
+                }
+            }
+            free(qs);
+        }
+    }
+
+    if (q[0] == 0) {
+        snprintf(q, sizeof(q), "你好，用一句话介绍一下你自己");
+    }
+    if (!web_monitor_wifi_connected() || !web_monitor_ai_configured()) {
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_sendstr(req, "{\"ok\":0,\"err\":\"未联网或未配置 Key\"}");
+        return ESP_OK;
+    }
+
+    started = voice_ai_ask(q);
+
+    char esc[400];
+    json_escape(q, esc, sizeof(esc));
+    char buf[512];
+    snprintf(buf, sizeof(buf), "{\"ok\":%d,\"q\":\"%s\"}", started ? 1 : 0, esc);
+    httpd_resp_set_type(req, "application/json; charset=utf-8");
+    httpd_resp_sendstr(req, buf);
+    return ESP_OK;
+}
+
+/* 网络分层诊断：/api/net?h=api.deepseek.com
+ * 分三步各自报结果，用来定位到底是 DNS、TCP 还是 TLS 出问题：
+ *   dns  = getaddrinfo 返回码（0 才对），并列出解析到的 IP
+ *   tcp  = 连 443 端口的结果（0 才对）和耗时
+ * 之前 HTTPS 一直卡在握手，需要这种分层结果才能判断是路由器拦了还是证书问题。 */
+static esp_err_t api_net_get(httpd_req_t *req)
+{
+    char host[96] = "api.deepseek.com";
+    char qs[192];
+
+    if (httpd_req_get_url_query_str(req, qs, sizeof(qs)) == ESP_OK) {
+        char v[96];
+        if (httpd_query_key_value(qs, "h", v, sizeof(v)) == ESP_OK && v[0]) {
+            strncpy(host, v, sizeof(host) - 1);
+            host[sizeof(host) - 1] = 0;
+        }
+    }
+
+    struct addrinfo hints;
+    struct addrinfo *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+
+    int dns = getaddrinfo(host, "443", &hints, &res);
+
+    char ip[32] = "";
+    int tcp = -1;
+    int ms = -1;
+    if (dns == 0 && res != NULL) {
+        struct sockaddr_in *sa = (struct sockaddr_in *)res->ai_addr;
+        snprintf(ip, sizeof(ip), IPSTR, IP2STR((esp_ip4_addr_t *)&sa->sin_addr));
+
+        int s = socket(AF_INET, SOCK_STREAM, 0);
+        if (s >= 0) {
+            int64_t t0 = esp_timer_get_time();
+            tcp = connect(s, res->ai_addr, res->ai_addrlen);
+            ms = (int)((esp_timer_get_time() - t0) / 1000);
+            close(s);
+        }
+        freeaddrinfo(res);
+    }
+
+    char buf[320];
+    time_t now = time(NULL);
+    struct tm tmv;
+    char ts[32] = "";
+    localtime_r(&now, &tmv);
+    strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tmv);
+
+    snprintf(buf, sizeof(buf),
+             "{\"host\":\"%s\",\"dns\":%d,\"ip\":\"%s\",\"tcp\":%d,\"ms\":%d,"
+             "\"net\":%d,\"heap\":%u,\"time\":\"%s\"}",
+             host, dns, ip, tcp, ms, (int)web_monitor_wifi_connected(),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL), ts);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_sendstr(req, buf);
+    return ESP_OK;
+}
+
+/* TLS 单独诊断：/api/tlstest?h=www.baidu.com
+ * 故意不指定路径、不指定 HTTP，只做一次 TLS 握手并读几个字节回来，
+ * 用来判断「是设备 TLS 整体坏了」还是「只有 deepseek 那个域名不行」。 */
+static esp_err_t api_tlstest_get(httpd_req_t *req)
+{
+    char host[96] = "www.baidu.com";
+    char qs[192];
+
+    if (httpd_req_get_url_query_str(req, qs, sizeof(qs)) == ESP_OK) {
+        char v[96];
+        if (httpd_query_key_value(qs, "h", v, sizeof(v)) == ESP_OK && v[0]) {
+            strncpy(host, v, sizeof(host) - 1);
+            host[sizeof(host) - 1] = 0;
+        }
+    }
+
+    esp_tls_cfg_t cfg = {
+        .crt_bundle_attach = esp_crt_bundle_attach,
+        .timeout_ms = 12000,
+    };
+
+    int ret = -9999;
+    int got = -1;
+    unsigned char first[16];
+    memset(first, 0, sizeof(first));
+
+    esp_tls_t *tls = esp_tls_init();
+    if (tls != NULL) {
+        ret = esp_tls_conn_new_sync(host, strlen(host), 443, &cfg, tls);
+        if (ret == 1) {
+            got = esp_tls_conn_read(tls, (char *)first, sizeof(first));
+        }
+        esp_tls_conn_destroy(tls);
+    }
+
+    char hex[40];
+    int o = 0;
+    for (int i = 0; i < 8 && o < (int)sizeof(hex) - 4; i++) {
+        o += snprintf(hex + o, sizeof(hex) - o, "%02x ", first[i]);
+    }
+    if (o == 0) {
+        hex[0] = 0;
+    }
+
+    char buf[256];
+    snprintf(buf, sizeof(buf),
+             "{\"host\":\"%s\",\"tls\":%d,\"read\":%d,\"first\":\"%s\",\"heap\":%u}",
+             host, ret, got, hex,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL));
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_sendstr(req, buf);
+    return ESP_OK;
+}
+
 static httpd_uri_t uri_index = {
     .uri = "/", .method = HTTP_GET, .handler = index_handler, .user_ctx = NULL,
 };
@@ -703,6 +887,15 @@ static httpd_uri_t uri_api_say = {
 static httpd_uri_t uri_api_audio = {
     .uri = "/api/audio", .method = HTTP_GET, .handler = api_audio_get, .user_ctx = NULL,
 };
+static httpd_uri_t uri_api_ai = {
+    .uri = "/api/ai", .method = HTTP_GET, .handler = api_ai_get, .user_ctx = NULL,
+};
+static httpd_uri_t uri_api_net = {
+    .uri = "/api/net", .method = HTTP_GET, .handler = api_net_get, .user_ctx = NULL,
+};
+static httpd_uri_t uri_api_tlstest = {
+    .uri = "/api/tlstest", .method = HTTP_GET, .handler = api_tlstest_get, .user_ctx = NULL,
+};
 static httpd_uri_t uri_api_cfg = {
     .uri = "/api/config", .method = HTTP_POST, .handler = api_config_post, .user_ctx = NULL,
 };
@@ -716,18 +909,19 @@ static httpd_uri_t uri_ws = {
 
 /* ---- 对话记录：内存环形 30 条，供 /chat 页展示（掉电即丢，不写 flash） ---- */
 #define CHAT_MAX       30
-#define CHAT_TEXT_MAX  120
+#define CHAT_TEXT_MAX  200
 typedef struct {
     char     text[CHAT_TEXT_MAX];
     char     cmd[20];
     uint8_t  ok;
+    uint8_t  who;           /* 0=我说的 1=AI 答的 */
     uint32_t up_s;          /* 设备开机后第几秒 */
 } chat_rec_t;
 
 static chat_rec_t s_chat[CHAT_MAX];
 static int s_chat_cnt;
 
-static void chat_add(const char *text, const char *cmd, int ok)
+static void chat_add_ex(const char *text, const char *cmd, int ok, int who)
 {
     if (s_chat_lock) xSemaphoreTake(s_chat_lock, portMAX_DELAY);
     chat_rec_t *r = &s_chat[s_chat_cnt % CHAT_MAX];
@@ -736,15 +930,21 @@ static void chat_add(const char *text, const char *cmd, int ok)
     strncpy(r->cmd, cmd ? cmd : "", sizeof(r->cmd) - 1);
     r->cmd[sizeof(r->cmd) - 1] = 0;
     r->ok = (uint8_t)(ok ? 1 : 0);
+    r->who = (uint8_t)(who ? 1 : 0);
     r->up_s = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS / 1000);
     s_chat_cnt++;
     if (s_chat_lock) xSemaphoreGive(s_chat_lock);
 }
 
+static void chat_add(const char *text, const char *cmd, int ok)
+{
+    chat_add_ex(text, cmd, ok, 0);
+}
+
 /* 返回最近 30 条，按时间正序。页面未连 WS 时也能靠它显示历史。 */
 static esp_err_t api_chat_get(httpd_req_t *req)
 {
-    char buf[400];
+    char buf[CHAT_TEXT_MAX * 2 + 128];
     int cnt = s_chat_cnt;
     int n = (cnt < CHAT_MAX) ? cnt : CHAT_MAX;
 
@@ -761,8 +961,9 @@ static esp_err_t api_chat_get(httpd_req_t *req)
         char esc[CHAT_TEXT_MAX * 2];
         json_escape(r.text, esc, sizeof(esc));
         snprintf(buf, sizeof(buf),
-                 "%s{\"t\":%u,\"text\":\"%s\",\"cmd\":\"%s\",\"ok\":%u}",
-                 k ? "," : "", (unsigned)r.up_s, esc, r.cmd, (unsigned)r.ok);
+                 "%s{\"t\":%u,\"text\":\"%s\",\"cmd\":\"%s\",\"ok\":%u,\"who\":%u}",
+                 k ? "," : "", (unsigned)r.up_s, esc, r.cmd, (unsigned)r.ok,
+                 (unsigned)r.who);
         httpd_resp_sendstr_chunk(req, buf);
     }
 
@@ -869,7 +1070,8 @@ static void start_http(void)
         &uri_index, &uri_index_html, &uri_control, &uri_control_html,
         &uri_config, &uri_config_html, &uri_css, &uri_js,
         &uri_favicon, &uri_api_cfg, &uri_api_status, &uri_ws,
-    &uri_chat, &uri_chat_html, &uri_api_chat, &uri_api_say, &uri_api_audio,
+    &uri_chat, &uri_chat_html, &uri_api_chat, &uri_api_say, &uri_api_audio, &uri_api_ai, &uri_api_net,
+    &uri_api_tlstest,
         &uri_frame, &uri_fallback,          /* 兜底必须放最后 */
     };
     for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); i++) {
@@ -905,6 +1107,17 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         s_sta_connected = true;
         ESP_LOGI(TAG, "WiFi 已连接, IP=" IPSTR "  打开 http://" IPSTR "/",
                  IP2STR(&e->ip_info.ip), IP2STR(&e->ip_info.ip));
+
+        /* 联网后立刻对时：TLS 要验证服务器证书，系统时间不对（1970 年）会直接
+         * 握手失败，表现为「明明能上网、HTTPS 就是连不上」。 */
+        if (!s_sntp_started) {
+            s_sntp_started = true;
+            esp_sntp_setoperatingmode(ESP_SNTP_OPMODE_POLL);
+            esp_sntp_setservername(0, "ntp.aliyun.com");
+            esp_sntp_setservername(1, "cn.pool.ntp.org");
+            esp_sntp_init();
+            ESP_LOGI(TAG, "SNTP 对时已启动（ntp.aliyun.com）");
+        }
 
         /* 开机路径：先拿 DHCP 地址，确认和配置的静态 IP 同网段后才切过去。
          * 静态 IP 填错网段时这样只会「不生效」，不会把设备直接变成不可达。 */
@@ -998,6 +1211,11 @@ esp_err_t web_monitor_start(void)
     }
     ESP_ERROR_CHECK(esp_wifi_start());
 
+    /* 关掉 WiFi 省电（modem sleep）。默认的 MIN_MODEM 会让长时间 TLS 传输
+     * 中途被射频休眠打断：实测 ASR 上送/LLM 请求偶尔 CONNECT 失败，
+     * TTS 长音频收到一半就读出错。AI 语音这条链必须常亮。 */
+    esp_wifi_set_ps(WIFI_PS_NONE);
+
     /* 静态 IP 不在这里直接套用：先让 DHCP 连上，拿到真实网段后再确认
      * （见 IP_EVENT_STA_GOT_IP 里的 same_subnet24 判断）。
      * 这样静态 IP 填错网段只会「不生效」，不会把设备变成连不上的状态。 */
@@ -1058,12 +1276,31 @@ void web_monitor_push_voice(const char *text, const char *cmd, int ok)
 {
     chat_add(text, cmd, ok);
 
-    char esc[200];
+    char esc[CHAT_TEXT_MAX * 2];
     json_escape(text ? text : "", esc, sizeof(esc));
-    char buf[300];
+    char buf[CHAT_TEXT_MAX * 2 + 80];
     snprintf(buf, sizeof(buf),
              "{\"evt\":\"voice\",\"text\":\"%s\",\"cmd\":\"%s\",\"ok\":%d}",
              esc, cmd ? cmd : "", ok ? 1 : 0);
+    ws_send_text(buf);
+}
+
+/* 一轮 AI 对话：用户那句 + AI 那句一起记，网页按 who 分左右气泡显示 */
+void web_monitor_push_ai(const char *user_text, const char *reply,
+                         const char *cmd, int ok)
+{
+    chat_add_ex(user_text, "", 1, 0);
+    chat_add_ex(reply, cmd, ok, 1);
+
+    char eu[CHAT_TEXT_MAX * 2];
+    char er[CHAT_TEXT_MAX * 2];
+    json_escape(user_text ? user_text : "", eu, sizeof(eu));
+    json_escape(reply ? reply : "", er, sizeof(er));
+
+    char buf[CHAT_TEXT_MAX * 4 + 96];
+    snprintf(buf, sizeof(buf),
+             "{\"evt\":\"ai\",\"user\":\"%s\",\"reply\":\"%s\",\"cmd\":\"%s\",\"ok\":%d}",
+             eu, er, cmd ? cmd : "", ok ? 1 : 0);
     ws_send_text(buf);
 }
 

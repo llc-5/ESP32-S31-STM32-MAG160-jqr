@@ -43,4 +43,9 @@ const char  *web_monitor_ai_host(void);          /* 默认 api.deepseek.com */
 /* 语音结果广播：text=识别文本，cmd=命中的命令名（未命中传 NULL），ok=是否已执行 */
 void web_monitor_push_voice(const char *text, const char *cmd, int ok);
 
+/* AI 一轮对话（用户那句 + AI 回答），cmd=本轮触发的动作名，ok=动作是否执行成功。
+ * 网页 /chat 页按此分左右气泡；未联网时页面照样显示历史，不会变成 404。 */
+void web_monitor_push_ai(const char *user_text, const char *reply,
+                         const char *cmd, int ok);
+
 #endif

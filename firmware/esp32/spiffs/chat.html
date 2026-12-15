@@ -6,11 +6,14 @@
 <title>MAG160 · 对话</title>
 <link rel="stylesheet" href="/style.css">
 <style>
-  .msg{background:var(--panel2);border-radius:6px;padding:8px 10px;margin-bottom:8px}
-  .msg .t{color:var(--dim);font-size:11px;margin-bottom:2px}
-  .msg .u{font-size:14px;line-height:1.5;word-break:break-all}
-  .msg .r{margin-top:5px}
-  #chatList{max-height:62vh;overflow-y:auto}
+  .msg{background:var(--panel2);border-radius:8px;padding:8px 10px;margin-bottom:8px;border:1px solid transparent}
+  .msg .t{color:var(--dim);font-size:11px;margin-bottom:3px}
+  .msg .u{font-size:14px;line-height:1.55;word-break:break-word;white-space:pre-wrap}
+  .msg .r{margin-top:6px}
+  .msg.me{margin-right:24px}
+  .msg.ai{margin-left:24px;border-color:var(--accent,#2f6feb);background:rgba(47,111,235,.08)}
+  .msg.ai .t{color:var(--accent,#2f6feb)}
+  #chatList{max-height:60vh;overflow-y:auto}
   .emptybox{border:1px dashed var(--line);border-radius:8px;padding:22px 16px;text-align:center;color:var(--dim)}
 </style>
 </head>
@@ -40,8 +43,9 @@
   <div class="card">
     <h2>语音对话记录</h2>
     <p class="small muted" style="margin:0 0 10px">
-      先说唤醒词 <b>「小热」</b>，听到应答音后 5 秒内说命令，例如「小热 打开继电器」。
-      没有唤醒词的话一律不执行，防止环境噪音误触发。
+      先说唤醒词 <b>「小热」</b>，5 秒内继续说。<br>
+      说固定命令（如「打开继电器」「前进」）会立刻执行并回一声提示音；<br>
+      其它问题交给 AI 回答，回答会被合成语音从喇叭读出来；需要动硬件时 AI 会自己带上动作标记。
     </p>
     <div class="row">
       <button class="ghost" id="btnReload">刷新记录</button>
@@ -52,7 +56,9 @@
   <div class="card">
     <h2>最近 30 条</h2>
     <div id="chatList"></div>
-    <div class="emptybox" id="chatEmpty" style="display:none">暂无对话记录</div>
+    <div class="emptybox" id="chatEmpty" style="display:none">
+      暂无对话记录<br><span class="small">（未联网也能看历史，只是不会刷新新内容）</span>
+    </div>
   </div>
 </main>
 
@@ -85,21 +91,29 @@ function paintEmpty() {
   empty.style.display = has ? 'none' : 'block';
 }
 
+/* who: 0=我说的（左） 1=AI 答的（右） */
 function addItem(it, atTop) {
   const d = document.createElement('div');
-  d.className = 'msg';
+  const isAI = Number(it.who) === 1;
+  d.className = 'msg ' + (isAI ? 'ai' : 'me');
 
-  let label, cls;
-  if (it.cmd === 'wake')            { label = '已唤醒';       cls = 'tag b'; }
-  else if (it.cmd === '未唤醒')      { label = '未唤醒，已忽略'; cls = 'tag y'; }
-  else if (!it.cmd)                  { label = '没匹配到命令';   cls = 'tag y'; }
-  else                               { label = CMD_NAME[it.cmd] || it.cmd;
-                                       cls = it.ok ? 'tag g' : 'tag r'; }
+  let tag = '';
+  if (it.cmd === 'wake') {
+    tag = '<span class="tag b">已唤醒</span>';
+  } else if (it.cmd === '未唤醒') {
+    tag = '<span class="tag y">未唤醒，已忽略</span>';
+  } else if (it.cmd) {
+    const names = String(it.cmd).split(',').filter(Boolean)
+      .map(c => CMD_NAME[c] || c).join(' + ');
+    tag = '<span class="tag ' + (it.ok ? 'g' : 'r') + '">' + esc(names) + '</span>';
+  } else if (!isAI) {
+    tag = '<span class="tag y">没匹配到命令</span>';
+  }
 
   d.innerHTML =
-    '<div class="t">开机 ' + fmtT(it.t) + '</div>' +
+    '<div class="t">' + (isAI ? 'AI' : '我') + ' · 开机 ' + fmtT(it.t) + '</div>' +
     '<div class="u">' + esc(it.text || '（没听清）') + '</div>' +
-    '<div class="r"><span class="' + cls + '">' + esc(label) + '</span></div>';
+    (tag ? '<div class="r">' + tag + '</div>' : '');
 
   if (atTop && box.firstChild) box.insertBefore(d, box.firstChild);
   else box.appendChild(d);
@@ -116,20 +130,24 @@ async function loadHistory() {
     box.scrollTop = box.scrollHeight;
     stat.textContent = '设备共记录 ' + (o.total || 0) + ' 条，显示最近 ' + (o.items || []).length + ' 条';
   } catch (e) {
-    /* 读不到就保留提示，不当作错误页 */
     stat.textContent = '读不到设备记录（' + e.message + '），连上后会自动刷新';
   }
   paintEmpty();
 }
 
-/* 实时：WS 推 evt:"voice" 时追加 */
+/* 实时 1：固定命令/唤醒结果 */
 MAG.on('voice', o => {
-  box.scrollTop = box.scrollHeight;
-  addItem({ t: 0, text: o.text, cmd: o.cmd, ok: o.ok }, false);
+  addItem({ t: 0, text: o.text, cmd: o.cmd, ok: o.ok, who: 0 }, false);
   box.scrollTop = box.scrollHeight;
 });
 
-/* WS 一连上就重拉一次历史，补上断线期间的记录 */
+/* 实时 2：一轮 AI 问答（用户那句 + AI 回答） */
+MAG.on('ai', o => {
+  addItem({ t: 0, text: o.user, who: 0 }, false);
+  addItem({ t: 0, text: o.reply, cmd: o.cmd, ok: o.ok, who: 1 }, false);
+  box.scrollTop = box.scrollHeight;
+});
+
 MAG.on('status', () => { if (!loadHistory._done) { loadHistory._done = 1; loadHistory(); } });
 
 document.getElementById('btnReload').onclick = () => { loadHistory._done = 1; loadHistory(); };

@@ -20,12 +20,15 @@
 #include "esp_crt_bundle.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 
 #include "nvs.h"
 
 #include "board_audio.h"
 #include "voice_ai.h"
 #include "voice_prompt.h"
+#include "llm_client.h"
+#include "ds_tts.h"
 #include "../web_monitor.h"
 #include "../cmd_link.h"
 #include "../link_cmd.h"
@@ -41,9 +44,9 @@ static const char *TAG = "VAI";
 #define VA_BOUNDARY      "----MAG160BOUNDARY"
 
 /* ---- VAD 门限（实测安静 RMS 20~50，说话 300~2500） ---- */
-#define VAD_START_RMS    250
-#define VAD_END_RMS      120
-#define VAD_START_CHUNKS 2                         /* 40ms 才算开口 */
+#define VAD_START_RMS    420
+#define VAD_END_RMS      180
+#define VAD_START_CHUNKS 3                         /* 60ms 才算开口，滤掉咔哒声/电流声 */
 #define VAD_END_CHUNKS   12                        /* 240ms 静音算说完 */
 #define VAD_MIN_MS       400
 
@@ -55,7 +58,11 @@ static const char *TAG = "VAI";
 
 static volatile bool s_ready;
 static volatile bool s_playing;                    /* 播报中：暂停采集，防自己的声音触发自己 */
-static volatile int  s_say_kind;                   /* 0=无 1=配置完成；由提示音任务消费 */
+static volatile int64_t s_mute_until;              /* 回声冷却截止时间（us） */
+static void voice_mute_after_play(void);
+static volatile int  s_say_kind;                   /* 0=无 1=配置完成 2=早上好；由提示音任务消费 */
+static volatile bool s_ask_pending;                /* 网页手动发起的一轮 AI 对话在排队 */
+static char          s_ask_text[160];
 static int64_t s_awake_until;                      /* 命令窗口截止时刻，单位 us */
 /* 播报统计：给网页 /api/say 回显，用来确认提示音真的放完了 */
 static volatile int s_play_done;                   /* 成功完成次数 */
@@ -63,6 +70,9 @@ static volatile int s_play_blocks;                 /* 上次播放块数 */
 static volatile int s_play_fail;                   /* 上次是否失败 */
 static volatile int s_play_ms;                     /* 上次播放耗时（毫秒） */
 static int64_t s_play_t0;                          /* 播报开始的时刻，用来做超时保护 */
+/* 播放互斥：提示音任务（开机问候/配置完成）和 AI 对话播报可能同时要出声，
+ * 两个任务一起写 I2S 会把数据打乱、表现为"播报中途断掉"。用一把锁串行化。 */
+static SemaphoreHandle_t s_play_lock;
 static char s_last_text[160];
 
 static uint8_t *s_wav;          /* 44 字节头 + PCM */
@@ -199,6 +209,11 @@ static void play_prompt(const int16_t *mono, unsigned n)
 
     ESP_LOGI(TAG, "播报开始：%u 样本，约 %.2f 秒", n, (float)n / VA_SR);
     int64_t t0 = esp_timer_get_time();
+
+    /* 同一时刻只允许一个播报者在写 I2S */
+    if (s_play_lock) {
+        xSemaphoreTake(s_play_lock, portMAX_DELAY);
+    }
     int blocks = 0, fail = 0;
 
     s_playing = true;
@@ -248,12 +263,33 @@ static void play_prompt(const int16_t *mono, unsigned n)
         dropped++;
     }
     ESP_LOGI(TAG, "播报后清积压：丢弃 %d 块，剩余 %d 帧", dropped, (int)ba_rx_backlog());
+    voice_mute_after_play();
     s_playing = false;
+    if (s_play_lock) {
+        xSemaphoreGive(s_play_lock);
+    }
 
     s_play_blocks = blocks;
     s_play_fail   = fail;
     s_play_ms     = (int)((esp_timer_get_time() - t0) / 1000);
     if (!fail) s_play_done++;
+}
+
+/* 播放结束后的「回声冷却」：喇叭声会绕回麦克风，且 I2S RX 队列里还压着几十毫秒的数据。
+ * 这里不做识别，直接把这批数据读掉扔掉，等冷却时间过去再恢复 VAD，
+ * 否则每次播完都会立刻「检测到说话」→ 上送一段自己的回声 → 白占 20 多秒把链路堵死。 */
+#define VA_ECHO_MUTE_MS 500
+
+static void voice_mute_after_play(void)
+{
+    static int16_t junk[VA_CHUNK];
+    int guard = 0;
+    while (ba_rx_backlog() > VA_CHUNK * 2 && guard++ < 300) {
+        if (ba_record_mono(junk, VA_CHUNK) != ESP_OK) {
+            break;
+        }
+    }
+    s_mute_until = esp_timer_get_time() + (int64_t)VA_ECHO_MUTE_MS * 1000;
 }
 
 void voice_ai_play_stat(voice_play_stat_t *st)
@@ -290,9 +326,17 @@ static void announce_once(void)
     s_say_kind = 1;
 }
 
-/* 提示音任务：只负责放音，和识别任务完全隔离，避免放音把识别卡住 */
+/* 提示音任务：只负责放音，和识别任务完全隔离，避免放音把识别卡住。
+ * 开机先延迟 1.5s 等 codec/功放稳定，自动播一遍「早上好」；之后按 kind 播报。 */
 static void prompt_task(void *arg)
 {
+    vTaskDelay(pdMS_TO_TICKS(1500));
+    if (s_say_kind == 0) {
+        ESP_LOGI(TAG, "开机问候：准备播放「早上好」（%.2f 秒）",
+                 (float)VOICE_GOOD_MORNING_SAMPLES / VA_SR);
+        s_say_kind = 2;
+    }
+
     for (;;) {
         int kind = s_say_kind;
         if (kind == 0) {
@@ -300,8 +344,13 @@ static void prompt_task(void *arg)
             continue;
         }
         s_say_kind = 0;
-        ESP_LOGI(TAG, "播放提示音「配置完成咯」");
-        play_prompt(VOICE_CFG_DONE, VOICE_CFG_DONE_SAMPLES);
+        if (kind == 1) {
+            ESP_LOGI(TAG, "播放提示音「配置完成咯」");
+            play_prompt(VOICE_CFG_DONE, VOICE_CFG_DONE_SAMPLES);
+        } else {
+            ESP_LOGI(TAG, "播放提示音「早上好」");
+            play_prompt(VOICE_GOOD_MORNING, VOICE_GOOD_MORNING_SAMPLES);
+        }
         ESP_LOGI(TAG, "提示音播放结束");
     }
 }
@@ -326,7 +375,7 @@ static int cloud_asr(const uint8_t *wav, int bytes, const char *key, const char 
     esp_http_client_config_t cfg = {
         .url = url,
         .method = HTTP_METHOD_POST,
-        .timeout_ms = 20000,
+        .timeout_ms = 8000,      /* 别用 20 秒：连不上时会把整个语音任务堵死 */
         .buffer_size = 4096,
         .buffer_size_tx = 4096,
         .crt_bundle_attach = esp_crt_bundle_attach,
@@ -343,13 +392,31 @@ static int cloud_asr(const uint8_t *wav, int bytes, const char *key, const char 
     int rc = -1;
     char *resp = NULL;
     do {
-        if (esp_http_client_open(cli, content_len) != ESP_OK) {
-            ESP_LOGE(TAG, "TLS/连接建立失败（查联网、Key、域名）");
+        esp_err_t oe = esp_http_client_open(cli, content_len);
+        if (oe != ESP_OK) {
+            ESP_LOGE(TAG, "TLS/连接建立失败: %s（url=%s 内存=%u PSRAM=%u）",
+                     esp_err_to_name(oe), url,
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL),
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
             break;
         }
         if (esp_http_client_write(cli, head, strlen(head)) <= 0) break;
-        int w = esp_http_client_write(cli, (const char *)wav, bytes);
-        if (w != bytes) { ESP_LOGW(TAG, "音频只写了 %d/%d 字节", w, bytes); break; }
+        /* 分块送音频：一次性 esp_http_client_write 传 40KB 以上会被 TLS 层直接判错
+         * （实测返回 -132，只写了 0 字节）。2KB 一块最稳。 */
+        {
+            int sent = 0;
+            while (sent < bytes) {
+                int step = (bytes - sent > 512) ? 512 : (bytes - sent);
+                int w = esp_http_client_write(cli, (const char *)wav + sent, step);
+                if (w <= 0) {
+                    ESP_LOGW(TAG, "音频写失败：已送 %d/%d 字节（ret=%d）", sent, bytes, w);
+                    break;
+                }
+                sent += w;
+            }
+            if (sent != bytes) { break; }
+            ESP_LOGI(TAG, "音频已送完 %d 字节", sent);
+        }
         if (esp_http_client_write(cli, tail, strlen(tail)) <= 0) break;
 
         if (esp_http_client_fetch_headers(cli) < 0) {
@@ -386,6 +453,19 @@ static int cloud_asr(const uint8_t *wav, int bytes, const char *key, const char 
     return rc;
 }
 
+static int rms_of(const int16_t *p, int n);
+
+/* 内存打点：定位「每请求一次就少十几 KB」的泄漏点 */
+static void heap_dbg(const char *where)
+{
+    ESP_LOGI(TAG, "[heap] %s = %u（PSRAM %u）", where,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+}
+
+/* AI 对话（定义在 handle_utterance 之后，这里先声明） */
+static void ai_talk(const char *key, const char *host, const char *text);
+
 static void handle_utterance(int samples)
 {
     const char *key  = web_monitor_api_key();
@@ -399,12 +479,15 @@ static void handle_utterance(int samples)
              (float)samples / VA_SR, bytes, host);
 
     char text[160] = {0};
+    heap_dbg("ASR 前");
     if (cloud_asr(s_wav, bytes, key, host, text, sizeof(text)) != 0) {
+        heap_dbg("ASR 失败后");
         ba_play_tone(400, 160, 6000);
         return;
     }
 
     strncpy(s_last_text, text, sizeof(s_last_text) - 1);
+    heap_dbg("ASR 成功后");
     ESP_LOGI(TAG, "识别结果：「%s」", text);
 
     /* ---- 唤醒词门控：命中才打开 5 秒命令窗口，窗口外一律不执行 ---- */
@@ -420,15 +503,18 @@ static void handle_utterance(int samples)
     int r = match_rule(text);
 
     if (r < 0) {
-        if (woke) {
+        /* 只说了唤醒词（"小热"）：开门，不浪费一次对话 */
+        bool pure_wake = woke && strlen(norm) <= strlen(WAKE_WORD) + 3;
+        if (pure_wake) {
             ESP_LOGI(TAG, "已唤醒，等你说命令");
             ba_play_tone(1200, 70, 6000);
             web_monitor_push_voice(text, "wake", 1);
         } else if (awake) {
-            ESP_LOGW(TAG, "命令窗口内，但这句话没匹配到命令");
-            web_monitor_push_voice(text, "", 0);
+            /* 唤醒窗口内、又不是固定命令 → 交给大模型自由对话 + 动作规划 */
+            ESP_LOGI(TAG, "交给 AI：「%s」", text);
+            ai_talk(key, host, text);
         } else {
-            ESP_LOGW(TAG, "没匹配到命令，且未唤醒 → 忽略");
+            ESP_LOGW(TAG, "没匹配到命令，且未唤醒 → 忽略（先说「" WAKE_WORD "」）");
             web_monitor_push_voice(text, "未唤醒", 0);
         }
         return;
@@ -454,6 +540,210 @@ static void handle_utterance(int samples)
         ba_play_tone(400, 180, 6000);
     }
     web_monitor_push_voice(text, RULES[r].name, ok ? 1 : 0);
+}
+
+/* ============================================================================
+ * AI 对话：识别文本 → DeepSeek 对话 → 解析动作标记 → 执行 → TTS 播报
+ *
+ * 「规划」是这样落地的：系统提示词里把可执行动作（继电器/电机）列清楚，
+ * 模型想动硬件就在回答末尾追加 <cmd>relay_on</cmd> 这类标记。
+ * 固件先摘标记、逐个下发命令，再把去掉标记的干净正文送去 TTS 念出来，
+ * 这样喇叭里不会念出「尖括号 cmd」这种噪音。
+ * ========================================================================== */
+#define CMD_TAG_OPEN   "<cmd>"
+#define CMD_TAG_CLOSE  "</cmd>"
+#define CMD_TAG_OPEN_L 5
+#define CMD_TAG_CLOSE_L 6
+
+static int cmd_by_name(const char *name, int len)
+{
+    for (int r = 0; r < (int)(sizeof(RULES) / sizeof(RULES[0])); r++) {
+        int n = (int)strlen(RULES[r].name);
+        if (n == len && strncmp(RULES[r].name, name, (size_t)len) == 0) {
+            return r;
+        }
+    }
+    return -1;
+}
+
+/* 摘掉回答里的 <cmd>动作</cmd>：正文写进 out，单个动作立即下发。
+ * ok_cnt / fail_cnt 回来告诉调用方动作执行成败。返回识别到的动作个数。 */
+static int strip_cmds(const char *reply, char *out, size_t cap,
+                      char *cmds, size_t cmds_cap, int *ok_cnt, int *fail_cnt)
+{
+    size_t o = 0;
+    size_t cn = 0;
+    int found = 0;
+
+    *ok_cnt = 0;
+    *fail_cnt = 0;
+    cmds[0] = 0;
+
+    const char *p = reply;
+    while (*p != '\0' && o + 1 < cap) {
+        const char *s = strstr(p, CMD_TAG_OPEN);
+        if (s == NULL) {
+            while (*p != '\0' && o + 1 < cap) {
+                out[o++] = *p++;
+            }
+            break;
+        }
+        while (p < s && o + 1 < cap) {
+            out[o++] = *p++;
+        }
+
+        const char *nm = s + CMD_TAG_OPEN_L;
+        const char *e = strstr(nm, CMD_TAG_CLOSE);
+        if (e == NULL) {                    /* 标记没闭合：当普通文字跳过 */
+            p = nm;
+            continue;
+        }
+        int nlen = (int)(e - nm);
+        while (nlen > 0 && (*nm == ' ' || *nm == '\t' || *nm == '\r' || *nm == '\n')) {
+            nm++;
+            nlen--;
+        }
+        while (nlen > 0 && (nm[nlen - 1] == ' ' || nm[nlen - 1] == '\t' ||
+                            nm[nlen - 1] == '\r' || nm[nlen - 1] == '\n')) {
+            nlen--;
+        }
+
+        found++;
+        int r = cmd_by_name(nm, nlen);
+        if (r < 0) {
+            ESP_LOGW(TAG, "AI 给了不认识的命令：%.*s", nlen, nm);
+            (*fail_cnt)++;
+        } else {
+            uint8_t res = 0xff;
+            esp_err_t e2 = cmd_link_send_arg(RULES[r].cmd, 0, &res);
+            if (e2 == ESP_OK && res == CMD_RESULT_OK) {
+                ESP_LOGI(TAG, "AI 规划动作「%s」→ 下发成功", RULES[r].name);
+                (*ok_cnt)++;
+            } else {
+                ESP_LOGE(TAG, "AI 规划动作「%s」→ 下发失败：%s（STM32 回 0x%02X）",
+                         RULES[r].name, esp_err_to_name(e2), res);
+                (*fail_cnt)++;
+            }
+            size_t nl = strlen(RULES[r].name);
+            if (cn + nl + 2 < cmds_cap) {
+                if (cn > 0) {
+                    cmds[cn++] = ',';
+                }
+                memcpy(cmds + cn, RULES[r].name, nl);
+                cn += nl;
+                cmds[cn] = 0;
+            }
+        }
+        p = e + CMD_TAG_CLOSE_L;
+    }
+    out[o] = 0;
+
+    /* 去掉首尾空白（模型常带换行） */
+    int b = 0;
+    while (out[b] == ' ' || out[b] == '\t' || out[b] == '\r' || out[b] == '\n') {
+        b++;
+    }
+    if (b > 0) {
+        memmove(out, out + b, strlen(out + b) + 1);
+    }
+    size_t l = strlen(out);
+    while (l > 0 && (out[l - 1] == ' ' || out[l - 1] == '\t' ||
+                     out[l - 1] == '\r' || out[l - 1] == '\n')) {
+        out[--l] = 0;
+    }
+    return found;
+}
+
+/* TTS 边收边播的回调：把一块 16k 单声道转成立体声，直接写 I2S。
+ * 播报期间送静音任务必须暂停（单写者），否则两个任务抢同一路 I2S 会卡死。 */
+static int16_t s_tts_st[1600 * 2];      /* 6.4KB 内部 RAM，只放一块 */
+
+static esp_err_t tts_play_cb(const int16_t *pcm, int samples)
+{
+    if (samples <= 0 || samples > 1600) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    for (int i = 0; i < samples; i++) {
+        s_tts_st[i * 2]     = pcm[i];
+        s_tts_st[i * 2 + 1] = pcm[i];
+    }
+    esp_err_t err = ba_play_push(s_tts_st, samples);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "写 I2S 失败: %s", esp_err_to_name(err));
+        return err;
+    }
+    return ESP_OK;
+}
+
+static void ai_talk(const char *key, const char *host, const char *text)
+{
+    static char reply[LLM_REPLY_MAX];
+    static char speak[LLM_REPLY_MAX];
+    char cmds[96];
+    int ok_cnt = 0, fail_cnt = 0;
+
+    reply[0] = '\0';
+    heap_dbg("LLM 前");
+    if (llm_chat(key, host, text, reply, sizeof(reply)) != ESP_OK) {
+        ESP_LOGE(TAG, "AI 对话失败（查 Key 余额/网络），本轮只播提示音");
+        web_monitor_push_ai(text, "（AI 无响应）", "", 0);
+        ba_play_tone(400, 160, 6000);
+        heap_dbg("LLM 失败后");
+        return;
+    }
+    ESP_LOGI(TAG, "【AI】%s", reply);
+    heap_dbg("LLM 成功后");
+
+    int ncmd = strip_cmds(reply, speak, sizeof(speak), cmds, sizeof(cmds), &ok_cnt, &fail_cnt);
+    ESP_LOGI(TAG, "播报正文：「%s」 动作 %d 个（成功 %d 失败 %d）：%s",
+             speak, ncmd, ok_cnt, fail_cnt, cmds);
+
+    if (speak[0] == '\0') {
+        /* 只给了命令没说话：给一句固定的确认语，别让喇叭静默 */
+        snprintf(speak, sizeof(speak), "好的，已经照做。");
+    }
+
+    /* 边合成边播：先暂停送静音任务（保证只有这里在写 I2S），播完再恢复。
+     * 网络断流时已经播出的部分保留，不会像"整段攒完再播"那样全丢。 */
+    tts_stat_t ts;
+    memset(&ts, 0, sizeof(ts));
+
+    s_playing = true;
+    s_play_t0 = esp_timer_get_time();
+    ba_set_volume(100);                 /* 播报一律拉满，避免"能听到但很小" */
+    if (s_play_lock) {
+        xSemaphoreTake(s_play_lock, portMAX_DELAY);
+    }
+    ba_keepalive_pause(true);
+    heap_dbg("TTS 前");
+
+    esp_err_t terr = tts_stream(key, host, NULL, speak, tts_play_cb, &ts);
+    heap_dbg("TTS 后");
+
+    /* 播完把 DMA 里的尾巴送出去，再交给送静音任务 */
+    vTaskDelay(pdMS_TO_TICKS(120));
+    ba_keepalive_pause(false);
+    voice_mute_after_play();
+    s_playing = false;
+    if (s_play_lock) {
+        xSemaphoreGive(s_play_lock);
+    }
+
+    s_play_blocks = ts.samples / 1600 + 1;
+    s_play_ms = ts.elapsed_ms;
+    s_play_fail = (terr == ESP_OK) ? 0 : 1;
+    if (terr == ESP_OK) {
+        s_play_done++;
+    } else {
+        ESP_LOGW(TAG, "TTS 播放未完成（HTTP %d，已播 %.2f 秒），只播了已收到的部分",
+                 ts.http, (float)ts.samples / 16000.0f);
+        ba_play_tone(900, 100, 5000);
+    }
+
+    web_monitor_push_ai(text, speak, cmds, (ncmd > 0 && fail_cnt == 0) ? 1 : 0);
+
+    ESP_LOGI(TAG, "本轮对话结束，栈剩余 %u 字节",
+             (unsigned)(uxTaskGetStackHighWaterMark(NULL) * sizeof(StackType_t)));
 }
 
 static int rms_of(const int16_t *p, int n)
@@ -523,12 +813,30 @@ static void voice_task(void *arg)
             }
         }
 
+        /* 网页手动发起的一轮 AI 对话：优先处理，不用对着麦克风说话 */
+        if (s_ask_pending) {
+            s_ask_pending = false;
+            ESP_LOGI(TAG, "网页请求 AI：「%s」", s_ask_text);
+            ai_talk(web_monitor_api_key(), web_monitor_ai_host(), s_ask_text);
+            continue;
+        }
+
         if (ba_record_mono(s_chunk, VA_CHUNK) != ESP_OK) {
             vTaskDelay(pdMS_TO_TICKS(20));
             continue;
         }
 
         int rms = rms_of(s_chunk, VA_CHUNK);
+
+        /* 刚播完的冷却期：读到的都是自己的回声，直接丢 */
+        if (esp_timer_get_time() < s_mute_until) {
+            rec = false;
+            loud = 0;
+            silence = 0;
+            n = 0;
+            speech_ms = 0;
+            continue;
+        }
 
         if (!rec) {
             /* 等开口：一直往预录环塞，开口时能补回前 300ms */
@@ -597,7 +905,12 @@ static void voice_task(void *arg)
 
 esp_err_t voice_ai_start(void)
 {
-    BaseType_t a = xTaskCreatePinnedToCore(voice_task, "voice_ai", 10240, NULL, 5, NULL, 0);
+    if (s_play_lock == NULL) {
+        s_play_lock = xSemaphoreCreateMutex();
+    }
+    /* 栈给到 16KB：这个任务里要跑 TLS 握手（mbedtls 递归较深）+ 网页推送的 JSON 拼装，
+ * 10KB 时实测会在 AI 播报结束后偶发栈溢出重启。 */
+    BaseType_t a = xTaskCreatePinnedToCore(voice_task, "voice_ai", 16384, NULL, 5, NULL, 1);
     BaseType_t b = xTaskCreatePinnedToCore(prompt_task, "voice_prompt", 4096, NULL, 4, NULL, 0);
     ESP_LOGI(TAG, "语音任务创建: voice_ai=%d voice_prompt=%d（0=失败）", (int)a, (int)b);
     if (a != pdPASS) {
@@ -619,4 +932,18 @@ const char *voice_ai_last_text(void)
 void voice_ai_say_cfg_done(void)
 {
     s_say_kind = 1;
+}
+
+bool voice_ai_ask(const char *text)
+{
+    if (text == NULL || text[0] == '\0') {
+        return false;
+    }
+    if (s_ask_pending) {
+        return false;               /* 上一轮还在排队，别叠加 */
+    }
+    strncpy(s_ask_text, text, sizeof(s_ask_text) - 1);
+    s_ask_text[sizeof(s_ask_text) - 1] = '\0';
+    s_ask_pending = true;
+    return true;
 }

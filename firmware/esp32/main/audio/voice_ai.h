@@ -35,6 +35,10 @@ const char *voice_ai_last_text(void);
  * 只是置个请求标志，真正的播放在语音任务里做，不会阻塞 HTTP 任务。 */
 void voice_ai_say_cfg_done(void);
 
+/* 手动发起一轮 AI 对话（网页 /api/ai?q=... 用，不用对着麦克风说话也能测
+ * ASR 之后的 LLM+TTS 链路）。同样是置标志，真正的网络请求在语音任务里做。 */
+bool voice_ai_ask(const char *text);
+
 /* 播报统计（供网页确认提示音是否真的播完） */
 typedef struct {
     int done;    /* 成功播完的次数 */
