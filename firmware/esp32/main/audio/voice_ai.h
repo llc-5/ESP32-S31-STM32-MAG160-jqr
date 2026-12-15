@@ -31,6 +31,21 @@ bool voice_ai_ready(void);
 /* 最近一次识别文本与命中的命令（供调试/网页读取） */
 const char *voice_ai_last_text(void);
 
+/* 手动播放一次「配置完成咯」（配置页的试听按钮、或想确认喇叭是否正常时用）。
+ * 只是置个请求标志，真正的播放在语音任务里做，不会阻塞 HTTP 任务。 */
+void voice_ai_say_cfg_done(void);
+
+/* 播报统计（供网页确认提示音是否真的播完） */
+typedef struct {
+    int done;    /* 成功播完的次数 */
+    int blocks;  /* 上次播放块数 */
+    int fail;    /* 上次是否失败（1=失败） */
+    int ms;      /* 上次播放耗时（毫秒） */
+    int busy;    /* 1=正在播 */
+} voice_play_stat_t;
+
+void voice_ai_play_stat(voice_play_stat_t *st);
+
 #ifdef __cplusplus
 }
 #endif

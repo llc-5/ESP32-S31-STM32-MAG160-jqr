@@ -22,6 +22,7 @@
 <nav>
   <a href="/">主页面</a>
   <a href="/control">控制</a>
+  <a href="/chat">对话</a>
   <a class="active" href="/config">配置</a>
 </nav>
 
@@ -78,6 +79,7 @@
     <div class="row">
       <button class="primary" id="save" style="padding:10px 22px">保存配置</button>
       <button id="btnRefresh" class="ghost">刷新状态</button>
+      <button id="btnSay" class="ghost">试听「配置完成咯」</button>
       <span id="msg" class="small"></span>
     </div>
     <p class="small muted" style="margin:10px 0 0">
@@ -115,6 +117,15 @@ async function refresh() {
 }
 
 el('btnRefresh').onclick = refresh;
+el('btnSay').onclick = async () => {
+  /* 只置个标志，设备在语音任务里播，不会卡住这里 */
+  try {
+    await fetch('/api/say', { cache: 'no-store' });
+    el('msg').innerHTML = '<span class="tag g">已发送</span> 设备应该正在播「配置完成咯」';
+  } catch (e) {
+    el('msg').innerHTML = '<span class="tag r">发送失败</span> ' + e.message;
+  }
+};
 
 el('save').onclick = async () => {
   const ssid = el('ssid').value.trim();

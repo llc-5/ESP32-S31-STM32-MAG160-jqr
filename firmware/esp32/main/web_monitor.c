@@ -49,6 +49,10 @@
 #include "uart_link.h"
 #include "cmd_link.h"
 #include "link_cmd.h"
+#include "audio/voice_ai.h"
+#include "audio/board_audio.h"
+
+#define BA_PA_PIN 57   /* NS4150B 使能脚，与 board_audio.c 的 BA_PA_GPIO 一致 */
 
 static const char *TAG = "WEB";
 
@@ -73,6 +77,7 @@ static const char *TAG = "WEB";
 #define PATH_CONFIG     "/spiffs/config.html"
 #define PATH_CSS        "/spiffs/style.css"
 #define PATH_JS         "/spiffs/mag.js"
+#define PATH_CHAT       "/spiffs/chat.html"
 
 /* 默认 AI 端点（DeepSeek 语音识别），网页上可改 */
 #define AI_HOST_DEFAULT "api.deepseek.com"
@@ -80,6 +85,11 @@ static const char *TAG = "WEB";
 static int s_ws_fd[WS_MAX_CLIENTS];
 static httpd_handle_t s_httpd;
 static SemaphoreHandle_t s_ws_lock;
+static SemaphoreHandle_t s_chat_lock;
+
+/* 前置声明：对话页的处理器与 JSON 转义在文件靠后的位置实现 */
+static esp_err_t api_chat_get(httpd_req_t *req);
+static size_t json_escape(const char *in, char *out, size_t cap);
 
 /* 最近一帧状态 */
 static int32_t  s_last_tmax, s_last_tmin;
@@ -360,6 +370,60 @@ static esp_err_t config_handler(httpd_req_t *req)
 {
     return send_file(req, PATH_CONFIG, "text/html; charset=utf-8");
 }
+static esp_err_t chat_handler(httpd_req_t *req)
+{
+    return send_file(req, PATH_CHAT, "text/html; charset=utf-8");
+}
+/* 试听：只是置标志让语音任务去播，这里立刻回 200，不阻塞 HTTP */
+static esp_err_t api_say_get(httpd_req_t *req)
+{
+    voice_ai_say_cfg_done();
+    voice_play_stat_t ps;
+    voice_ai_play_stat(&ps);
+    char buf[192];
+    snprintf(buf, sizeof(buf),
+             "{\"ok\":1,\"say\":\"配置完成咯\",\"done\":%d,\"blocks\":%d,\"fail\":%d,\"ms\":%d,\"busy\":%d}",
+             ps.done, ps.blocks, ps.fail, ps.ms, ps.busy);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_sendstr(req, buf);
+    return ESP_OK;
+}
+/* 音频通路诊断：pa=1 才说明功放使能脚真的拉高了。
+ * 带 ?lv=0/1 时先设置该电平，用来判断高有效还是低有效。 */
+static esp_err_t api_audio_get(httpd_req_t *req)
+{
+    char q[16] = {0};
+    int lv = -1;
+    if (httpd_req_get_url_query_len(req) > 0) {
+        httpd_req_get_url_query_str(req, q, sizeof(q));
+        char v[4] = {0};
+        if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK &&
+            httpd_query_key_value(q, "lv", v, sizeof(v)) == ESP_OK) {
+            lv = atoi(v);
+        }
+    }
+    esp_err_t set_ret = ESP_OK;
+    if (lv == 0 || lv == 1) {
+        set_ret = ba_pa_set(lv);
+    }
+    char buf[256];
+    int pa = ba_pa_level();
+    uint8_t r31 = 0, r32 = 0, r01 = 0;
+    int e31 = ba_codec_reg(0x31, &r31);   /* bit5=DAC 静音 */
+    int e32 = ba_codec_reg(0x32, &r32);   /* DAC 数字音量 */
+    int e01 = ba_codec_reg(0x01, &r01);   /* 时钟管理：非零才说明 codec 真的在跑 */
+    int sv  = ba_set_volume(100);
+    snprintf(buf, sizeof(buf),
+             "{\"ready\":%d,\"pa\":%d,\"want\":%d,\"set_ok\":%d,\"pa_pin\":%d,"
+             "\"reg31\":%u,\"err31\":%d,\"mute\":%d,\"vol32\":%u,\"err32\":%d,"
+             "\"reg01\":%u,\"err01\":%d,\"setvol\":%d}",
+             (int)ba_ready(), pa, lv, (int)(set_ret == ESP_OK), BA_PA_PIN,
+             (unsigned)r31, e31, (int)((r31 >> 5) & 1), (unsigned)r32, e32,
+             (unsigned)r01, e01, sv);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_sendstr(req, buf);
+    return ESP_OK;
+}
 static esp_err_t css_handler(httpd_req_t *req)
 {
     return send_file(req, PATH_CSS, "text/css; charset=utf-8");
@@ -624,6 +688,21 @@ static httpd_uri_t uri_js = {
 static httpd_uri_t uri_favicon = {
     .uri = "/favicon.ico", .method = HTTP_GET, .handler = favicon_handler, .user_ctx = NULL,
 };
+static httpd_uri_t uri_chat = {
+    .uri = "/chat", .method = HTTP_GET, .handler = chat_handler, .user_ctx = NULL,
+};
+static httpd_uri_t uri_chat_html = {
+    .uri = "/chat.html", .method = HTTP_GET, .handler = chat_handler, .user_ctx = NULL,
+};
+static httpd_uri_t uri_api_chat = {
+    .uri = "/api/chat", .method = HTTP_GET, .handler = api_chat_get, .user_ctx = NULL,
+};
+static httpd_uri_t uri_api_say = {
+    .uri = "/api/say", .method = HTTP_GET, .handler = api_say_get, .user_ctx = NULL,
+};
+static httpd_uri_t uri_api_audio = {
+    .uri = "/api/audio", .method = HTTP_GET, .handler = api_audio_get, .user_ctx = NULL,
+};
 static httpd_uri_t uri_api_cfg = {
     .uri = "/api/config", .method = HTTP_POST, .handler = api_config_post, .user_ctx = NULL,
 };
@@ -634,6 +713,63 @@ static httpd_uri_t uri_ws = {
     .uri = WS_URI, .method = HTTP_GET, .handler = ws_handler, .user_ctx = NULL,
     .is_websocket = true, .handle_ws_control_frames = true,
 };
+
+/* ---- 对话记录：内存环形 30 条，供 /chat 页展示（掉电即丢，不写 flash） ---- */
+#define CHAT_MAX       30
+#define CHAT_TEXT_MAX  120
+typedef struct {
+    char     text[CHAT_TEXT_MAX];
+    char     cmd[20];
+    uint8_t  ok;
+    uint32_t up_s;          /* 设备开机后第几秒 */
+} chat_rec_t;
+
+static chat_rec_t s_chat[CHAT_MAX];
+static int s_chat_cnt;
+
+static void chat_add(const char *text, const char *cmd, int ok)
+{
+    if (s_chat_lock) xSemaphoreTake(s_chat_lock, portMAX_DELAY);
+    chat_rec_t *r = &s_chat[s_chat_cnt % CHAT_MAX];
+    strncpy(r->text, text ? text : "", CHAT_TEXT_MAX - 1);
+    r->text[CHAT_TEXT_MAX - 1] = 0;
+    strncpy(r->cmd, cmd ? cmd : "", sizeof(r->cmd) - 1);
+    r->cmd[sizeof(r->cmd) - 1] = 0;
+    r->ok = (uint8_t)(ok ? 1 : 0);
+    r->up_s = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS / 1000);
+    s_chat_cnt++;
+    if (s_chat_lock) xSemaphoreGive(s_chat_lock);
+}
+
+/* 返回最近 30 条，按时间正序。页面未连 WS 时也能靠它显示历史。 */
+static esp_err_t api_chat_get(httpd_req_t *req)
+{
+    char buf[400];
+    int cnt = s_chat_cnt;
+    int n = (cnt < CHAT_MAX) ? cnt : CHAT_MAX;
+
+    httpd_resp_set_type(req, "application/json; charset=utf-8");
+    snprintf(buf, sizeof(buf), "{\"total\":%d,\"items\":[", cnt);
+    httpd_resp_sendstr_chunk(req, buf);
+
+    for (int k = 0; k < n; k++) {
+        chat_rec_t r;
+        if (s_chat_lock) xSemaphoreTake(s_chat_lock, portMAX_DELAY);
+        r = s_chat[(cnt - n + k) % CHAT_MAX];
+        if (s_chat_lock) xSemaphoreGive(s_chat_lock);
+
+        char esc[CHAT_TEXT_MAX * 2];
+        json_escape(r.text, esc, sizeof(esc));
+        snprintf(buf, sizeof(buf),
+                 "%s{\"t\":%u,\"text\":\"%s\",\"cmd\":\"%s\",\"ok\":%u}",
+                 k ? "," : "", (unsigned)r.up_s, esc, r.cmd, (unsigned)r.ok);
+        httpd_resp_sendstr_chunk(req, buf);
+    }
+
+    httpd_resp_sendstr_chunk(req, "]}");
+    httpd_resp_sendstr_chunk(req, NULL);
+    return ESP_OK;
+}
 
 /* ---- 最近一帧：原始 8bit 索引，尺寸/方向/序号走响应头 ---- */
 static esp_err_t frame_raw_handler(httpd_req_t *req)
@@ -718,7 +854,7 @@ static void start_http(void)
     cfg.stack_size = 6144;
     cfg.lru_purge_enable = true;
     cfg.max_open_sockets = 7;      /* 多页面 + 状态轮询，别把连接数卡死 */
-    cfg.max_uri_handlers  = 16;    /* 默认只有 8 个！这里注册了 14 条，超了会静默失败 */
+    cfg.max_uri_handlers  = 24;    /* 默认 8；本工程注册 17 条，超了会静默失败，兜底路由最先被丢 */
     cfg.recv_wait_timeout = 8;
     cfg.send_wait_timeout = 8;
 
@@ -733,6 +869,7 @@ static void start_http(void)
         &uri_index, &uri_index_html, &uri_control, &uri_control_html,
         &uri_config, &uri_config_html, &uri_css, &uri_js,
         &uri_favicon, &uri_api_cfg, &uri_api_status, &uri_ws,
+    &uri_chat, &uri_chat_html, &uri_api_chat, &uri_api_say, &uri_api_audio,
         &uri_frame, &uri_fallback,          /* 兜底必须放最后 */
     };
     for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); i++) {
@@ -812,6 +949,7 @@ static esp_err_t mount_spiffs(void)
 esp_err_t web_monitor_start(void)
 {
     s_ws_lock = xSemaphoreCreateMutex();
+    s_chat_lock = xSemaphoreCreateMutex();
     for (int i = 0; i < WS_MAX_CLIENTS; i++) s_ws_fd[i] = -1;
 
     ESP_ERROR_CHECK(mount_spiffs());
@@ -918,6 +1056,8 @@ static size_t json_escape(const char *in, char *out, size_t cap)
 
 void web_monitor_push_voice(const char *text, const char *cmd, int ok)
 {
+    chat_add(text, cmd, ok);
+
     char esc[200];
     json_escape(text ? text : "", esc, sizeof(esc));
     char buf[300];

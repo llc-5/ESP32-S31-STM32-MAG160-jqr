@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MAG160 · 对话</title>
+<link rel="stylesheet" href="/style.css">
+<style>
+  .msg{background:var(--panel2);border-radius:6px;padding:8px 10px;margin-bottom:8px}
+  .msg .t{color:var(--dim);font-size:11px;margin-bottom:2px}
+  .msg .u{font-size:14px;line-height:1.5;word-break:break-all}
+  .msg .r{margin-top:5px}
+  #chatList{max-height:62vh;overflow-y:auto}
+  .emptybox{border:1px dashed var(--line);border-radius:8px;padding:22px 16px;text-align:center;color:var(--dim)}
+</style>
+</head>
+<body>
+
+<div id="banner"></div>
+
+<header>
+  <h1>⚡ MAG160 · 对话</h1>
+  <span class="dot" id="connDot"></span>
+  <span id="connText" class="muted small">未连接</span>
+  <span class="grow"></span>
+  <div class="row">
+    <a href="/"><button class="ghost">主页面</button></a>
+    <a href="/config"><button class="ghost">配置</button></a>
+  </div>
+</header>
+
+<nav>
+  <a href="/">主页面</a>
+  <a href="/control">控制</a>
+  <a class="active" href="/chat">对话</a>
+  <a href="/config">配置</a>
+</nav>
+
+<main>
+  <div class="card">
+    <h2>语音对话记录</h2>
+    <p class="small muted" style="margin:0 0 10px">
+      先说唤醒词 <b>「小热」</b>，听到应答音后 5 秒内说命令，例如「小热 打开继电器」。
+      没有唤醒词的话一律不执行，防止环境噪音误触发。
+    </p>
+    <div class="row">
+      <button class="ghost" id="btnReload">刷新记录</button>
+      <span class="muted small" id="statLine">—</span>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>最近 30 条</h2>
+    <div id="chatList"></div>
+    <div class="emptybox" id="chatEmpty" style="display:none">暂无对话记录</div>
+  </div>
+</main>
+
+<footer>MAG160 · 对话页 · 记录只存在设备内存里，掉电清空，不上传</footer>
+
+<script src="/mag.js"></script>
+<script>
+const box   = document.getElementById('chatList');
+const empty = document.getElementById('chatEmpty');
+const stat  = document.getElementById('statLine');
+
+const CMD_NAME = {
+  relay_on:'继电器闭合', relay_off:'继电器断开',
+  motor_fwd:'前进', motor_back:'后退', motor_left:'左转',
+  motor_right:'右转', motor_stop:'停止'
+};
+
+const esc = s => String(s == null ? '' : s)
+  .replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+
+const fmtT = s => {
+  s = Number(s) || 0;
+  const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), ss = s % 60;
+  const p = n => String(n).padStart(2, '0');
+  return h > 0 ? h + ':' + p(m) + ':' + p(ss) : p(m) + ':' + p(ss);
+};
+
+function paintEmpty() {
+  const has = box.children.length > 0;
+  empty.style.display = has ? 'none' : 'block';
+}
+
+function addItem(it, atTop) {
+  const d = document.createElement('div');
+  d.className = 'msg';
+
+  let label, cls;
+  if (it.cmd === 'wake')            { label = '已唤醒';       cls = 'tag b'; }
+  else if (it.cmd === '未唤醒')      { label = '未唤醒，已忽略'; cls = 'tag y'; }
+  else if (!it.cmd)                  { label = '没匹配到命令';   cls = 'tag y'; }
+  else                               { label = CMD_NAME[it.cmd] || it.cmd;
+                                       cls = it.ok ? 'tag g' : 'tag r'; }
+
+  d.innerHTML =
+    '<div class="t">开机 ' + fmtT(it.t) + '</div>' +
+    '<div class="u">' + esc(it.text || '（没听清）') + '</div>' +
+    '<div class="r"><span class="' + cls + '">' + esc(label) + '</span></div>';
+
+  if (atTop && box.firstChild) box.insertBefore(d, box.firstChild);
+  else box.appendChild(d);
+  paintEmpty();
+}
+
+async function loadHistory() {
+  try {
+    const r = await fetch('/api/chat', { cache: 'no-store' });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const o = await r.json();
+    box.innerHTML = '';
+    (o.items || []).forEach(it => addItem(it, false));
+    box.scrollTop = box.scrollHeight;
+    stat.textContent = '设备共记录 ' + (o.total || 0) + ' 条，显示最近 ' + (o.items || []).length + ' 条';
+  } catch (e) {
+    /* 读不到就保留提示，不当作错误页 */
+    stat.textContent = '读不到设备记录（' + e.message + '），连上后会自动刷新';
+  }
+  paintEmpty();
+}
+
+/* 实时：WS 推 evt:"voice" 时追加 */
+MAG.on('voice', o => {
+  box.scrollTop = box.scrollHeight;
+  addItem({ t: 0, text: o.text, cmd: o.cmd, ok: o.ok }, false);
+  box.scrollTop = box.scrollHeight;
+});
+
+/* WS 一连上就重拉一次历史，补上断线期间的记录 */
+MAG.on('status', () => { if (!loadHistory._done) { loadHistory._done = 1; loadHistory(); } });
+
+document.getElementById('btnReload').onclick = () => { loadHistory._done = 1; loadHistory(); };
+
+loadHistory();
+paintEmpty();
+MAG.autoStart();
+</script>
+</body>
+</html>

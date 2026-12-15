@@ -1,6 +1,6 @@
 idf_component_register(
-    SRCS "main.c" "thermal_preview.c" "uart_link.c" "cmd_link.c" "web_monitor.c" "audio/board_audio.c" "audio/voice_ai.c"
-    INCLUDE_DIRS "."
+    SRCS "main.c" "thermal_preview.c" "uart_link.c" "cmd_link.c" "web_monitor.c" "audio/board_audio.c" "audio/voice_ai.c" "audio/voice_prompt.c"
+    INCLUDE_DIRS "." "audio"
 )
 
 # 把 spiffs/ 目录打包成 storage 分区的文件系统镜像，并随 idf.py flash 一起烧录。

@@ -9,6 +9,7 @@
 #include "driver/i2s_std.h"
 #include "esp_codec_dev.h"
 #include "esp_codec_dev_defaults.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -48,6 +49,12 @@ static const char *TAG = "AUDIO";
 static SemaphoreHandle_t s_tx_mtx;
 static volatile bool s_keep_run;
 static volatile bool s_keep_pause;
+
+/* 播报源：只由送静音任务读、按 10ms 一块顺序写进 I2S。
+ * 单写者 + 连续供数 = 时钟不断、零块不插进人声，播放时长等于音频本身。 */
+static const int16_t *s_pb_src;
+static volatile int   s_pb_total;   /* 总帧数，0 表示没有播报 */
+static volatile int   s_pb_pos;
 
 /* 直通试听期间要让出 TX，否则送静音的零块会夹进人声里 */
 void ba_keepalive_pause(bool pause)
@@ -96,36 +103,164 @@ int ba_rx_backlog(void)
     return s_cap_run ? ring_avail() : 0;
 }
 
-/* 加锁写满一整块（放音、送静音都走它，避免两个任务把数据交叉写乱） */
+/* 写满一整块。带 200ms 等待：正常时按实时速率节流（10ms 一块），
+ * 万一 DMA 出问题也只是 200ms 后返回错误，绝不会把任务永久挂住。 */
 static esp_err_t tx_write_all(const int16_t *buf, int frames)
 {
     size_t want = (size_t)frames * BA_CH * sizeof(int16_t);
     size_t done = 0;
+    int tries = 0;
     while (done < want) {
         size_t w = 0;
         esp_err_t err = i2s_channel_write(s_tx, (const char *)buf + done, want - done, &w,
-                                          pdMS_TO_TICKS(BA_WRITE_TIMEOUT_MS));
+                                          pdMS_TO_TICKS(200));
         if (err != ESP_OK && err != ESP_ERR_TIMEOUT) {
             return err;
         }
-        if (w == 0) {
+        if (w > 0) {
+            done += w;
+            tries = 0;
+            continue;
+        }
+        if (++tries > 3) {          /* 600ms 还写不进：放弃这一块 */
             return ESP_ERR_TIMEOUT;
         }
-        done += w;
+        vTaskDelay(pdMS_TO_TICKS(5));
     }
     return ESP_OK;
 }
 
+/* ---- 播报：直写 I2S TX ----
+ * 之前直写会卡死，根因是 GPIO56(DOUT) 被 thermal_preview 里的按键占用，DMA 出不去。
+ * 该冲突已解除，现在回到直写路径（非阻塞 + 重试，绝不挂住任务）。 */
+esp_err_t ba_play_push(const int16_t *stereo, int frames)
+{
+    if (!s_ready || s_tx == NULL || stereo == NULL || frames <= 0) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    return ba_play_pcm(stereo, frames);
+}
+
+/* 播报交给送静音任务顺序喂：调用方只需保证 stereo 在播完前有效 */
+esp_err_t ba_play_start(const int16_t *stereo, int frames)
+{
+    if (!s_ready || !s_keep_run || stereo == NULL || frames <= 0) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    /* 播报前把通路拉到最大：DAC 音量 100 + 功放使能脚显式拉高。
+     * 之前只靠 esp_codec_dev 打开时的默认值，音量偏小，听感上像"没出声"。 */
+    if (s_dev) {
+        esp_codec_dev_set_out_vol(s_dev, 100);
+    }
+    gpio_set_direction((gpio_num_t)BA_PA_GPIO, GPIO_MODE_OUTPUT);
+    gpio_set_level((gpio_num_t)BA_PA_GPIO, 1);
+
+    int guard = 0;
+    while (s_pb_total > 0 && guard++ < 300) {   /* 上一段还没放完，最多等 3 秒 */
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    s_pb_src = stereo;
+    s_pb_pos = 0;
+    s_pb_total = frames;
+    return ESP_OK;
+}
+
+bool ba_play_busy(void)
+{
+    return s_pb_total > 0;
+}
+
+int ba_pa_level(void)
+{
+    return gpio_get_level((gpio_num_t)BA_PA_GPIO);
+}
+
+/* 走 codec 设备路径放音：由 esp_codec_dev 负责 enable / 解除静音 / 拉高功放脚。
+ * GPIO56 冲突解除后这条路才第一次真正可用，是 ES8311 的标准用法。 */
+esp_err_t ba_play_codec(const int16_t *stereo, int frames)
+{
+    if (s_dev == NULL || stereo == NULL || frames <= 0) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    s_keep_pause = true;                 /* 暂停送静音，避免零块夹进人声 */
+    vTaskDelay(pdMS_TO_TICKS(30));
+    int ret = esp_codec_dev_write(s_dev, (void *)stereo, frames * BA_CH * (int)sizeof(int16_t));
+    s_keep_pause = false;
+    ESP_LOGI(TAG, "codec 放音: %d 帧 -> ret=%d, 功放脚=%d", frames, ret, ba_pa_level());
+    return (ret == ESP_CODEC_DEV_OK) ? ESP_OK : ESP_FAIL;
+}
+
+/* 手动设置功放使能脚，用来判断到底能不能拉高、高有效还是低有效 */
+esp_err_t ba_pa_set(int level)
+{
+    esp_err_t e1 = gpio_set_direction((gpio_num_t)BA_PA_GPIO, GPIO_MODE_OUTPUT);
+    esp_err_t e2 = gpio_set_level((gpio_num_t)BA_PA_GPIO, level ? 1 : 0);
+    int rd = gpio_get_level((gpio_num_t)BA_PA_GPIO);
+    ESP_LOGI(TAG, "PA 设置: 目标=%d dir=%s set=%s 读回=%d", level,
+             esp_err_to_name(e1), esp_err_to_name(e2), rd);
+    return (rd == (level ? 1 : 0)) ? ESP_OK : ESP_FAIL;
+}
+
+/* 直接读 ES8311 寄存器：用来确认 DAC 有没有被静音、数字音量是不是 0 */
+esp_err_t ba_set_volume(int vol)
+{
+    if (s_dev == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    return esp_codec_dev_set_out_vol(s_dev, vol);
+}
+
+esp_err_t ba_codec_reg(uint8_t reg, uint8_t *val)
+{
+    if (s_bus == NULL || val == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    i2c_device_config_t dc = {
+        .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+        .device_address = ES8311_CODEC_DEFAULT_ADDR,
+        .scl_speed_hz = 100000,
+    };
+    i2c_master_dev_handle_t d = NULL;
+    esp_err_t e = i2c_master_bus_add_device(s_bus, &dc, &d);
+    if (e != ESP_OK) {
+        return e;
+    }
+    e = i2c_master_transmit_receive(d, &reg, 1, val, 1, 100);
+    i2c_master_bus_rm_device(d);
+    return e;
+}
+
 static void tx_keepalive_task(void *arg)
 {
-    const int fr = BA_SR / 100; /* 10ms 一块，越短时钟越不容易断 */
+    const int fr = BA_SR / 100; /* 10ms 一块：实测 160/240/320 帧里最快（240、320 会跨描述符多等一次） */
     int16_t *z = calloc((size_t)fr * BA_CH, sizeof(int16_t));
     if (z == NULL) {
         ESP_LOGE(TAG, "送静音任务内存不足");
         vTaskDelete(NULL);
         return;
     }
+    /* 关掉 auto_clear 后，i2s_channel_write 在 DMA 还有空位时会「立刻返回」而不阻塞，
+     * 不加节拍就是 100% 忙等，把同核的 HTTP 任务饿死（网页 15 秒超时就是这么来的）。
+     * 用 vTaskDelayUntil 钉住 10ms 节拍：写入本身阻塞超过 10ms 就立即返回，不会叠加延迟。 */
+    TickType_t next = xTaskGetTickCount();
     while (s_keep_run) {
+        /* 播报期间不送静音，把这一块让给人声（不暂停任务，否则 TX 断数、时钟停） */
+        int total = s_pb_total;
+        int pos = s_pb_pos;
+        if (total > 0 && pos < total) {
+            int n = total - pos;
+            if (n > fr) {
+                n = fr;
+            }
+            tx_write_all(s_pb_src + (size_t)pos * BA_CH, n);
+            s_pb_pos = pos + n;
+            if (pos + n >= total) {
+                s_pb_total = 0;
+                s_pb_pos = 0;
+            }
+            vTaskDelayUntil(&next, pdMS_TO_TICKS(10));
+            continue;
+        }
         if (s_keep_pause) {
             vTaskDelay(pdMS_TO_TICKS(5));
             continue;
@@ -136,6 +271,7 @@ static void tx_keepalive_task(void *arg)
                 xSemaphoreGive(s_tx_mtx);
             }
         }
+        vTaskDelayUntil(&next, pdMS_TO_TICKS(10));
     }
     free(z);
     vTaskDelete(NULL);
@@ -201,7 +337,11 @@ esp_err_t ba_start_keepalive(void)
         s_tx_mtx = xSemaphoreCreateMutex();
     }
     s_keep_run = true;
-    BaseType_t ok = xTaskCreatePinnedToCore(tx_keepalive_task, "ba_txka", 3072, NULL, 7, NULL, 0);
+    /* 送静音任务必须常驻：它是 TX 的唯一写者，空闲喂零、播报喂人声，
+     * 这样 BCLK/WS 一直连续，录音不会有空帧，播报也不会被补零挤慢。 */
+    /* 绑到 core 1：core 0 上已经有 thermal(6)、rx_capture(7)、httpd，
+     * 这个任务每 10ms 都要写一次 I2S，留在 core 0 会把网页和取流一起拖慢。 */
+    BaseType_t ok = xTaskCreatePinnedToCore(tx_keepalive_task, "ba_txka", 3072, NULL, 4, NULL, 1);
     if (ok != pdPASS) {
         s_keep_run = false;
         ESP_LOGE(TAG, "送静音任务创建失败");
@@ -214,7 +354,7 @@ esp_err_t ba_start_keepalive(void)
         s_cap_run = false;
         ESP_LOGW(TAG, "接收任务创建失败，退回同步读");
     }
-    ESP_LOGI(TAG, "已启动常驻送静音 + 接收任务（环形缓冲 %d 帧 / %.1f 秒）",
+    ESP_LOGI(TAG, "送静音 + 录音接收任务已启动（环形缓冲 %d 帧 / %.1f 秒）",
              BA_RING_FRAMES, (float)BA_RING_FRAMES / BA_SR);
     return ESP_OK;
 }
@@ -225,12 +365,17 @@ esp_err_t ba_play_pcm(const int16_t *stereo, int frames)
     if (!s_ready || s_tx == NULL) {
         return ESP_ERR_INVALID_STATE;
     }
-    bool locked = false;
+    /* 必须拿到锁才能写：I2S 的 write 不是可重入的，
+     * 两个任务同时写会让驱动内部互锁，表现就是放音永久卡死（块 1 就再也不返回）。
+     * 所以拿不到锁宁可放弃本次，绝不放行无锁写。 */
     if (s_tx_mtx) {
-        locked = (xSemaphoreTake(s_tx_mtx, pdMS_TO_TICKS(500)) == pdTRUE);
+        if (xSemaphoreTake(s_tx_mtx, pdMS_TO_TICKS(2000)) != pdTRUE) {
+            ESP_LOGW(TAG, "放音拿不到 TX 锁（送静音任务占着），放弃本次");
+            return ESP_ERR_TIMEOUT;
+        }
     }
     esp_err_t r = tx_write_all(stereo, frames);
-    if (locked) {
+    if (s_tx_mtx) {
         xSemaphoreGive(s_tx_mtx);
     }
     return r;
@@ -403,7 +548,8 @@ esp_err_t ba_init(void)
 
     /* ---------- 2. I2S 全双工（ESP 主，codec 从，MCLK=256*fs）---------- */
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
-    chan_cfg.auto_clear = true;   /* TX 没数据时补静音，时钟不停，RX 才有节拍 */
+    chan_cfg.auto_clear = false;  /* 不让驱动自己补零：它会占掉约 2/3 的 DMA 输出，
+                                 2.17 秒的语音被拉长到 6.5 秒。补零交给送静音任务做。 */
     err = i2s_new_channel(&chan_cfg, &s_tx, &s_rx);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "I2S 通道创建失败: %s", esp_err_to_name(err));
@@ -461,7 +607,7 @@ esp_err_t ba_init(void)
     es_cfg.use_mclk = BA_USE_MCLK;
     es_cfg.mclk_div = 256;
     es_cfg.digital_mic = false;
-    es_cfg.no_dac_ref = true;   /* 录音只走 ADC：关掉 DAC 参考，走 PLL×2（参考工程同款设置） */
+    es_cfg.no_dac_ref = false;  /* 放音要 DAC 正常参考：之前为录音关掉 DAC 参考，导致放音写不进去（codec 写返回 0） */
     es_cfg.hw_gain.pa_voltage = 5.0f;
     es_cfg.hw_gain.codec_dac_voltage = 3.3f;
 

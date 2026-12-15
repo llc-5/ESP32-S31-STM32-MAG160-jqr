@@ -53,6 +53,24 @@ esp_err_t ba_start_keepalive(void);
 /* 暂停/恢复送静音（麦克风直通喇叭试听时用，避免零块夹进人声） */
 void ba_keepalive_pause(bool pause);
 
+/* 播报：把立体声 PCM 塞进内部队列，由送静音任务顺序写入 I2S（避免跨任务并发写卡死）。
+ * 队列满返回 ESP_ERR_NO_MEM，调用方稍后重试；ba_play_busy() 为 false 表示已放完。 */
+esp_err_t ba_play_push(const int16_t *stereo, int frames);
+bool ba_play_busy(void);
+/* 播报：把立体声 PCM 交给送静音任务顺序写入 I2S（单写者，节奏=实时）。
+ * 调用方需保证 stereo 在 ba_play_busy() 变 false 之前一直有效。 */
+esp_err_t ba_play_start(const int16_t *stereo, int frames);
+/* 诊断：读功放使能脚(PA_CTRL)的实际电平，1=已使能、0=功放没开（喇叭必然没声） */
+int ba_pa_level(void);
+/* 手动设置功放使能脚（诊断用：判断能不能拉高、是不是低有效） */
+esp_err_t ba_pa_set(int level);
+/* 读 ES8311 寄存器（诊断：0x31 的 bit5 是 DAC 静音，0x32 是 DAC 数字音量） */
+esp_err_t ba_codec_reg(uint8_t reg, uint8_t *val);
+/* 走 codec 设备路径同步放音（esp_codec_dev_write，会阻塞到数据进 DMA） */
+esp_err_t ba_play_codec(const int16_t *stereo, int frames);
+/* 设置 DAC 输出音量（0~100），返回底层错误码 */
+esp_err_t ba_set_volume(int vol);
+
 #ifdef __cplusplus
 }
 #endif

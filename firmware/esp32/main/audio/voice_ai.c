@@ -21,8 +21,11 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
+#include "nvs.h"
+
 #include "board_audio.h"
 #include "voice_ai.h"
+#include "voice_prompt.h"
 #include "../web_monitor.h"
 #include "../cmd_link.h"
 #include "../link_cmd.h"
@@ -44,7 +47,22 @@ static const char *TAG = "VAI";
 #define VAD_END_CHUNKS   12                        /* 240ms 静音算说完 */
 #define VAD_MIN_MS       400
 
+/* ---- 唤醒词 ---- */
+#define WAKE_WORD        "小热"
+#define WAKE_WINDOW_US   (5LL * 1000 * 1000)       /* 唤醒后 5 秒内可下命令 */
+#define NVS_NS_LOCAL     "magcfg"
+#define KEY_ANNOUNCED    "anncd"
+
 static volatile bool s_ready;
+static volatile bool s_playing;                    /* 播报中：暂停采集，防自己的声音触发自己 */
+static volatile int  s_say_kind;                   /* 0=无 1=配置完成；由提示音任务消费 */
+static int64_t s_awake_until;                      /* 命令窗口截止时刻，单位 us */
+/* 播报统计：给网页 /api/say 回显，用来确认提示音真的放完了 */
+static volatile int s_play_done;                   /* 成功完成次数 */
+static volatile int s_play_blocks;                 /* 上次播放块数 */
+static volatile int s_play_fail;                   /* 上次是否失败 */
+static volatile int s_play_ms;                     /* 上次播放耗时（毫秒） */
+static int64_t s_play_t0;                          /* 播报开始的时刻，用来做超时保护 */
 static char s_last_text[160];
 
 static uint8_t *s_wav;          /* 44 字节头 + PCM */
@@ -165,6 +183,129 @@ static int match_rule(const char *text)
     return -1;
 }
 
+/* 播一段单声道 PCM（16kHz int16）。
+ * 写法：只把双声道数据推给 board_audio 的播报队列，真正写 I2S 由送静音任务顺序完成。
+ * 这样彻底避开"两个任务同时写 I2S 导致 i2s_channel_write 永久卡住"的问题。
+ * 播放期间置 s_playing，播完丢弃积压，否则喇叭声会被麦克风收回去再触发一轮识别（自激）。 */
+static void play_prompt(const int16_t *mono, unsigned n)
+{
+    enum { BLK = 160 };
+    static int16_t junk[VA_CHUNK];
+
+    if (!mono || n == 0 || !ba_ready()) {
+        ESP_LOGW(TAG, "播报跳过：mono=%p n=%u ready=%d", (const void *)mono, n, (int)ba_ready());
+        return;
+    }
+
+    ESP_LOGI(TAG, "播报开始：%u 样本，约 %.2f 秒", n, (float)n / VA_SR);
+    int64_t t0 = esp_timer_get_time();
+    int blocks = 0, fail = 0;
+
+    s_playing = true;
+    s_play_t0 = esp_timer_get_time();
+
+    /* 整段先交给 codec 设备路径（esp_codec_dev_write：自动 enable / 解静音 / 拉功放脚），
+     * 这条是 ES8311 的标准用法；失败再退回「送静音任务顺序喂」的直写路径。 */
+    int16_t *st = (int16_t *)heap_caps_malloc((size_t)n * 2 * sizeof(int16_t), MALLOC_CAP_SPIRAM);
+    if (st == NULL) {
+        st = (int16_t *)heap_caps_malloc((size_t)n * 2 * sizeof(int16_t), MALLOC_CAP_8BIT);
+    }
+    if (st == NULL) {
+        ESP_LOGW(TAG, "播报缓冲分配失败：需 %u 字节", (unsigned)(n * 4u));
+        fail = 1;
+    } else {
+        for (unsigned k = 0; k < n; k++) {
+            st[k * 2]     = mono[k];
+            st[k * 2 + 1] = mono[k];
+        }
+        if (ba_play_codec(st, (int)n) == ESP_OK) {
+            blocks = (int)((n + BLK - 1) / BLK);
+        } else if (ba_play_start(st, (int)n) == ESP_OK) {
+            int w = 0;
+            while (ba_play_busy() && w++ < 500) {   /* 上限 10 秒兜底 */
+                vTaskDelay(pdMS_TO_TICKS(20));
+            }
+            if (ba_play_busy()) {
+                ESP_LOGW(TAG, "播报超时：任务未在 10 秒内放完");
+                fail = 1;
+            } else {
+                blocks = (int)((n + BLK - 1) / BLK);
+            }
+        } else {
+            ESP_LOGW(TAG, "播报启动失败：两条放音路径都不可用");
+            fail = 1;
+        }
+        heap_caps_free(st);
+    }
+    ESP_LOGI(TAG, "播报结束：%d 块，失败=%d，总耗时 %.2f 秒",
+             blocks, fail, (double)(esp_timer_get_time() - t0) / 1e6);
+
+    /* 丢掉播报期间积下来的麦克风数据；读不到就停，不要空等 */
+    int guard = 0;
+    int dropped = 0;
+    while (ba_rx_backlog() > VA_CHUNK * 3 && guard++ < 200) {
+        if (ba_record_mono(junk, VA_CHUNK) != ESP_OK) break;
+        dropped++;
+    }
+    ESP_LOGI(TAG, "播报后清积压：丢弃 %d 块，剩余 %d 帧", dropped, (int)ba_rx_backlog());
+    s_playing = false;
+
+    s_play_blocks = blocks;
+    s_play_fail   = fail;
+    s_play_ms     = (int)((esp_timer_get_time() - t0) / 1000);
+    if (!fail) s_play_done++;
+}
+
+void voice_ai_play_stat(voice_play_stat_t *st)
+{
+    if (!st) return;
+    st->done   = s_play_done;
+    st->blocks = s_play_blocks;
+    st->fail   = s_play_fail;
+    st->ms     = s_play_ms;
+    st->busy   = s_playing ? 1 : 0;
+}
+
+/* 配置完整播报：只在第一次「已联网 + 已配 Key」时播一遍「配置完成咯」。
+ * 标记先写再播——万一播报出问题，也不会每次开机都重播。 */
+static void announce_once(void)
+{
+    nvs_handle_t h;
+    uint8_t done = 0;
+
+    if (nvs_open(NVS_NS_LOCAL, NVS_READONLY, &h) == ESP_OK) {
+        nvs_get_u8(h, KEY_ANNOUNCED, &done);
+        nvs_close(h);
+    }
+    if (done) return;
+
+    if (nvs_open(NVS_NS_LOCAL, NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_u8(h, KEY_ANNOUNCED, 1);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+
+    ESP_LOGI(TAG, "配置完整，准备播放「配置完成咯」（%.2f 秒）",
+             (float)VOICE_CFG_DONE_SAMPLES / VA_SR);
+    s_say_kind = 1;
+}
+
+/* 提示音任务：只负责放音，和识别任务完全隔离，避免放音把识别卡住 */
+static void prompt_task(void *arg)
+{
+    for (;;) {
+        int kind = s_say_kind;
+        if (kind == 0) {
+            vTaskDelay(pdMS_TO_TICKS(80));
+            continue;
+        }
+        s_say_kind = 0;
+        ESP_LOGI(TAG, "播放提示音「配置完成咯」");
+        play_prompt(VOICE_CFG_DONE, VOICE_CFG_DONE_SAMPLES);
+        ESP_LOGI(TAG, "提示音播放结束");
+    }
+}
+
 /* 发一次识别请求；返回 0 成功 */
 static int cloud_asr(const uint8_t *wav, int bytes, const char *key, const char *host,
                      char *text, size_t tcap)
@@ -266,10 +407,36 @@ static void handle_utterance(int samples)
     strncpy(s_last_text, text, sizeof(s_last_text) - 1);
     ESP_LOGI(TAG, "识别结果：「%s」", text);
 
+    /* ---- 唤醒词门控：命中才打开 5 秒命令窗口，窗口外一律不执行 ---- */
+    char norm[200];
+    normalize(text, norm, sizeof(norm));
+    bool woke = (norm[0] != 0 && strstr(norm, WAKE_WORD) != NULL);
+    if (woke) {
+        s_awake_until = esp_timer_get_time() + WAKE_WINDOW_US;
+        ESP_LOGI(TAG, "唤醒词「" WAKE_WORD "」命中，5 秒内可下命令");
+    }
+    bool awake = (esp_timer_get_time() < s_awake_until);
+
     int r = match_rule(text);
+
     if (r < 0) {
-        ESP_LOGW(TAG, "没匹配到命令（语句见上，可在此处扩充关键词）");
-        web_monitor_push_voice(text, NULL, 0);
+        if (woke) {
+            ESP_LOGI(TAG, "已唤醒，等你说命令");
+            ba_play_tone(1200, 70, 6000);
+            web_monitor_push_voice(text, "wake", 1);
+        } else if (awake) {
+            ESP_LOGW(TAG, "命令窗口内，但这句话没匹配到命令");
+            web_monitor_push_voice(text, "", 0);
+        } else {
+            ESP_LOGW(TAG, "没匹配到命令，且未唤醒 → 忽略");
+            web_monitor_push_voice(text, "未唤醒", 0);
+        }
+        return;
+    }
+
+    if (!awake) {
+        ESP_LOGW(TAG, "未唤醒，忽略命令「%s」（先说「" WAKE_WORD "」）", text);
+        web_monitor_push_voice(text, "未唤醒", 0);
         ba_play_tone(500, 120, 5000);
         return;
     }
@@ -311,6 +478,7 @@ static void voice_task(void *arg)
     int speech_ms = 0;
     int loud = 0;
     int64_t last_warn = 0;
+    bool s_announced = false;
 
     ESP_LOGI(TAG, "在线识别任务启动（需联网 + API Key 才工作）");
 
@@ -334,6 +502,25 @@ static void voice_task(void *arg)
             }
             vTaskDelay(pdMS_TO_TICKS(1000));
             continue;
+        }
+
+        /* 第一次可用了：播「配置完成咯」（NVS 有标记就跳过） */
+        if (!s_announced) {
+            s_announced = true;
+            announce_once();
+        }
+
+        /* 提示音正在播：不采集，免得把喇叭声当成用户说话。
+         * 8 秒兜底：万一播报链路出问题没回来，识别也必须恢复，绝不能跟着一起停摆。 */
+        if (s_playing) {
+            if (esp_timer_get_time() - s_play_t0 > 8LL * 1000 * 1000) {
+                ESP_LOGW(TAG, "播报超时 8 秒，强制恢复识别");
+                s_playing = false;
+                s_play_fail = 1;
+            } else {
+                vTaskDelay(pdMS_TO_TICKS(20));
+                continue;
+            }
         }
 
         if (ba_record_mono(s_chunk, VA_CHUNK) != ESP_OK) {
@@ -410,7 +597,12 @@ static void voice_task(void *arg)
 
 esp_err_t voice_ai_start(void)
 {
-    xTaskCreatePinnedToCore(voice_task, "voice_ai", 12288, NULL, 5, NULL, 0);
+    BaseType_t a = xTaskCreatePinnedToCore(voice_task, "voice_ai", 10240, NULL, 5, NULL, 0);
+    BaseType_t b = xTaskCreatePinnedToCore(prompt_task, "voice_prompt", 4096, NULL, 4, NULL, 0);
+    ESP_LOGI(TAG, "语音任务创建: voice_ai=%d voice_prompt=%d（0=失败）", (int)a, (int)b);
+    if (a != pdPASS) {
+        return ESP_ERR_NO_MEM;
+    }
     return ESP_OK;
 }
 
@@ -422,4 +614,9 @@ bool voice_ai_ready(void)
 const char *voice_ai_last_text(void)
 {
     return s_last_text;
+}
+
+void voice_ai_say_cfg_done(void)
+{
+    s_say_kind = 1;
 }

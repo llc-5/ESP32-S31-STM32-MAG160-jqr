@@ -101,7 +101,10 @@ static const char *TAG = "THERMAL";
  * UART1 TX=GPIO38(J2-22) / RX=GPIO43(J2-17)，见 uart_link.c。
  * 按键沿用参考工程 IO56，若 Core Board 上该脚不可用可改。 */
 
-#define LINK_PIN_KEY            56      /* 按键：IO56 ── 按键 ── GND，内部上拉 */
+/* 按键脚：原来是 56，但 GPIO56 是 I2S 的放音数据脚（DOUT，接 codec DSDIN），
+ * 被这里配成输入上拉后 I2S 拿不到 56，放音写不进去、喇叭不出声（开机日志 gpio: conflict found for GPIO[56]）。
+ * 现在改为 -1 = 不用按键（显示方向仍可由网页 dir 参数控制）；要恢复按键请换一个真正空闲的 GPIO。 */
+#define LINK_PIN_KEY            (-1)    /* -1：禁用，把 GPIO56 让给 I2S 放音 */
 
 /* ---------------- 温度校准 ---------------- */
 
@@ -635,6 +638,7 @@ static void th_rotate(uint8_t dir)
 
 static void th_key_init(void)
 {
+#if LINK_PIN_KEY >= 0
     gpio_config_t k = {
         .pin_bit_mask = (1ULL << LINK_PIN_KEY),
         .mode         = GPIO_MODE_INPUT,
@@ -643,11 +647,15 @@ static void th_key_init(void)
         .intr_type    = GPIO_INTR_DISABLE,
     };
     ESP_ERROR_CHECK(gpio_config(&k));
+#endif
 }
 
 /* 每帧调用一次，返回 1 表示检测到一次「按下」边沿（已消抖） */
 static uint8_t th_key_scan(void)
 {
+#if LINK_PIN_KEY < 0
+    return 0;   /* 未指定按键脚：GPIO56 留给 I2S 放音 */
+#else
     static int last = 1, stable = 1, cnt = 0;
     int lv = gpio_get_level((gpio_num_t)LINK_PIN_KEY);
 
@@ -665,6 +673,7 @@ static uint8_t th_key_scan(void)
         if (lv == 0) return 1;      /* 按下 = 低电平 */
     }
     return 0;
+#endif
 }
 
 /* ---------------- UART 链路（原 SPI 链路的唯一改动点）---------------- */

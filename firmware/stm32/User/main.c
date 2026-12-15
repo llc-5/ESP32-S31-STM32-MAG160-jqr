@@ -135,7 +135,6 @@ static uint16_t n_ok, n_timeout, n_xor, n_row;
 static uint16_t n_frame;
 /* 32 位计数 + 最后一包的包头快照：用于把「收到的是什么」直接显示到屏上 */
 static uint32_t n_ok_cnt, n_frame_cnt;
-static uint8_t  s_last_hdr[LINK_HDR_BYTES];
 static uint8_t  s_row_max;       /* 收到过的最大行号：159/119 说明整帧能凑齐，157/117 说明尾部丢了 */
 static uint16_t n_dir_chg;       /* 方向切换次数：>2 说明对端 dir 在乱跳（每切一次整屏要重填 68ms） */
 
@@ -493,6 +492,8 @@ static void draw_glyph24(uint16_t x, uint16_t y, const uint8_t *g,
 static void show_mode(uint16_t top_h)
 {
     uint16_t y, x0;
+    (void)s_relay_state;   /* 继电器/电机状态仍在变量里跟踪，只是不再画到屏上（诊断面板已移除） */
+    (void)s_motor_state;
     LCD_FillArea(0, 0, LCD_WIDTH, top_h, BLACK);
     if (top_h < 26) return;
     y  = (uint16_t)((top_h - 24) / 2);
@@ -513,77 +514,27 @@ static void draw_glyph_line(uint16_t y, const uint8_t *idx, uint8_t n)
 
 static void show_no_signal(void)
 {
-    static const uint8_t line1[] = {
-        MG_WEI, MG_LIAN, MG_JIE, MG_RE, MG_CHENG,
-        MG_XIANG, MG_SHE, MG_XIANG, MG_TOU
-    };
-    static const uint8_t line2[] = { MG_WU, MG_SHU, MG_RU };
+    /* 两行各 3 字（共 72px 宽），完全落在图像区（x 40..200, y 70..190）内部：
+     * 一旦收到图像数据，行数据会把它整块覆盖掉，不需要额外清屏——
+     * 以前一行 9 字宽 216px，两侧永远露在图像外面，看起来就像"已连接仍显示未连接"。 */
+    static const uint8_t line1[] = { MG_WEI, MG_LIAN, MG_JIE };
+    static const uint8_t line2[] = { MG_RE, MG_XIANG, MG_TOU };
     LCD_Fill(BLACK);
-    draw_glyph_line(128, line1, (uint8_t)(sizeof(line1) / sizeof(line1[0])));
-    draw_glyph_line(168, line2, (uint8_t)(sizeof(line2) / sizeof(line2[0])));
+    draw_glyph_line(110, line1, (uint8_t)(sizeof(line1) / sizeof(line1[0])));
+    draw_glyph_line(150, line2, (uint8_t)(sizeof(line2) / sizeof(line2[0])));
 }
 
-/* 诊断面板：把这些数字显示出来，一眼能判断问题在哪一层
- *   RX=0        → 一个字节都没收到：接线 / 共地 / 波特率
- *   RX>0 但 PKT=0 → 数据在进但包不合法：同步或校验问题
- *   ORE>0       → USART 溢出，读取跟不上
- */
-static void show_diag(void)
-{
-    char b[48];
-    uint16_t y = 194;
-
-    LCD_FillArea(0, 190, LCD_WIDTH, LCD_HEIGHT - 190, BLACK);
-
-    LCD_ShowString(4, y, "-- UART DIAG --", WHITE, BLACK, 1); y += 12;
-
-    sprintf(b, "RX   : %lu", (unsigned long)s_bytes_total);
-    LCD_ShowString(4, y, b, s_bytes_total ? GREEN : RED, BLACK, 1); y += 12;
-
-    sprintf(b, "MAGIC: %lu", (unsigned long)s_magic_ok);
-    LCD_ShowString(4, y, b, WHITE, BLACK, 1); y += 12;
-
-    sprintf(b, "XORB : %u  PKTOK:%lu", s_xor_bad, (unsigned long)s_pkt_ok);
-    LCD_ShowString(4, y, b, s_xor_bad ? RED : (s_pkt_ok ? GREEN : WHITE), BLACK, 1); y += 12;
-
-    /* 关键行：校验通过的包里，行号合法的有几个、成帧几个 */
-    sprintf(b, "OKROW: %lu  FRAME:%lu", (unsigned long)n_ok_cnt, (unsigned long)n_frame_cnt);
-    LCD_ShowString(4, y, b, n_ok_cnt ? GREEN : RED, BLACK, 1); y += 12;
-
-    sprintf(b, "HDR: %02X %02X %02X %02X %02X %02X",
-            s_last_hdr[0], s_last_hdr[1], s_last_hdr[2],
-            s_last_hdr[3], s_last_hdr[4], s_last_hdr[5]);
-    LCD_ShowString(4, y, b, WHITE, BLACK, 1); y += 12;
-
-    /* 最后一包的 dir / row / 该 dir 应有的行数 + 见过的最大行号（MX 与 R 差 1 就说明尾部包在丢） */
-    sprintf(b, "D:%u R:%u/%u MX:%u", (unsigned)s_last_hdr[4], (unsigned)s_last_hdr[3],
-            (unsigned)((s_last_hdr[4] == LINK_DIR_90 || s_last_hdr[4] == LINK_DIR_270)
-                       ? LINK_PIX_W : LINK_PIX_H),
-            (unsigned)s_row_max);
-    LCD_ShowString(4, y, b, WHITE, BLACK, 1); y += 12;
-
-    sprintf(b, "ORE:%u NR:%u DC:%u", s_ore_cnt, (unsigned)n_row, (unsigned)n_dir_chg);
-    LCD_ShowString(4, y, b, (s_ore_cnt || n_row) ? RED : WHITE, BLACK, 1); y += 12;
-
-    sprintf(b, "RLY:%u M:%u", s_relay_state, s_motor_state);
-    LCD_ShowString(4, y, b, WHITE, BLACK, 1);
-}
+/* 诊断面板已删除：串口日志里同样能看 RX/PKTOK/OKROW，屏上不再挤占显示区。 */
 
 static void no_signal_bump(void)
 {
     if (s_no_signal_ticks < 0xFFFF) s_no_signal_ticks++;
 
-    /* 第一次达到阈值：清屏并给出中文提示 + 诊断 */
+    /* 达到阈值：清屏并给出「未连接 / 热像头」提示（不再画 UART 诊断数据） */
     if (s_no_signal_ticks == NO_SIGNAL_LIMIT && !s_warn_on) {
         s_warn_on = 1;
-        LCD_Fill(BLACK);
         show_no_signal();
-        show_diag();
         return;
-    }
-    /* 之后每累计 4 次刷新一次诊断，让计数持续更新（能看出是否在变化） */
-    if (s_warn_on && (s_no_signal_ticks % 4) == 0) {
-        show_diag();
     }
 }
 
@@ -732,10 +683,6 @@ static void img_packet(void)
 
     dir = s_pkt[4];
 
-    /* 把最后一包的包头留一份，供诊断行显示（不管包是否合法都记） */
-    s_last_hdr[0] = s_pkt[0]; s_last_hdr[1] = s_pkt[1]; s_last_hdr[2] = s_pkt[2];
-    s_last_hdr[3] = s_pkt[3]; s_last_hdr[4] = s_pkt[4]; s_last_hdr[5] = s_pkt[5];
-
     if (dir >= LINK_DIR_COUNT) dir = LINK_DIR_0;
     rot    = (dir == LINK_DIR_90 || dir == LINK_DIR_270);
     rows   = rot ? LINK_PIX_W : LINK_PIX_H;
@@ -830,8 +777,6 @@ static void feed_byte(uint8_t b)
             if (pkt_xor_ok(s_img_len)) {
                 if (s_pkt_ok < 0xFFFFFFFFUL) s_pkt_ok++;
                 img_packet();
-                /* 没画成功任何一行时，定期刷新诊断（一旦能出图就不再刷，避免占带宽） */
-                if (n_ok_cnt == 0 && (s_pkt_ok & 0x3FFu) == 0) show_diag();
             } else {
                 if (s_xor_bad < 0xFFFF) s_xor_bad++;
                 if (n_xor < 0xFFFF) n_xor++;
