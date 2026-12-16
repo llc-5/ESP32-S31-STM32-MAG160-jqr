@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>MAG160 · 热像主页</title>
+<title>MAG160 · 主页面</title>
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
@@ -31,20 +31,16 @@
 
 <main>
   <div class="grid2">
-    <!-- 左：热像 -->
+    <!-- 左：热成像状态（画面只显示在本地屏，网页不再传热像图） -->
     <div class="card">
-      <h2>实时热像（160×120 索引图 → 铁红伪彩）</h2>
-      <canvas id="cvThermal" width="160" height="120"></canvas>
-      <div class="colorbar" id="colorbar"></div>
-      <div class="row small muted" style="justify-content:space-between;margin-top:4px">
-        <span>冷</span><span>调色板索引 0–255，与 STM32 屏一致</span><span>热</span>
+      <h2>热成像状态</h2>
+      <div class="kv" style="margin-top:6px">
+        <span>热成像</span>
+        <b id="st-th" class="v">等待数据…</b>
       </div>
-      <div class="row" style="margin-top:10px">
-        <button id="btnPause">暂停</button>
-        <button id="btnSmooth">像素/平滑</button>
-        <button id="btnShot">保存 PNG</button>
-        <span class="small muted" id="scrHint">等待数据…</span>
-      </div>
+      <p class="small muted" style="margin-top:6px">
+        热像画面只显示在本地屏幕上，网页不再接收热像图，只显示是否在正常成像。
+      </p>
       <div class="grid4" style="margin-top:12px">
         <div class="stat"><div class="k">最高温</div><div class="v hot" id="st-tmax">--</div></div>
         <div class="stat"><div class="k">最低温</div><div class="v cold" id="st-tmin">--</div></div>
@@ -80,97 +76,33 @@
   </div>
 </main>
 
-<footer>MAG160 · ESP32-S31 内置页 · 协议 /ws（frame / status / ack / log / voice）</footer>
+<footer>MAG160 · ESP32-S31 内置页 · 热像仅本地显示，网页只报状态</footer>
 
-<script>
-const PAL = [[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,8],[0,0,8],[0,0,8],[0,0,8],[0,0,8],[0,0,16],[8,0,16],[8,0,16],[8,0,16],[8,0,16],[8,0,16],[8,0,25],[8,0,25],[8,0,25],[8,0,25],[8,0,25],[8,0,25],[8,0,33],[8,0,33],[16,0,33],[16,0,33],[16,0,33],[16,0,41],[16,0,41],[16,0,41],[16,0,41],[16,0,41],[16,0,41],[16,0,49],[16,0,49],[16,0,49],[16,0,49],[25,0,49],[25,0,49],[25,0,58],[25,0,58],[25,0,58],[25,0,58],[25,0,58],[25,0,66],[25,0,66],[25,0,66],[25,0,66],[25,0,66],[25,0,66],[33,0,74],[33,0,74],[33,0,74],[33,0,74],[33,0,74],[33,0,74],[33,0,82],[33,0,82],[33,0,82],[33,0,82],[33,0,82],[33,0,90],[41,0,90],[41,0,90],[41,0,90],[41,0,90],[41,0,90],[49,0,90],[49,0,90],[49,0,90],[49,0,90],[58,4,90],[58,4,90],[58,4,90],[58,4,90],[58,4,90],[66,4,90],[66,4,90],[66,4,90],[66,8,90],[74,8,90],[74,8,90],[74,8,90],[74,8,90],[82,8,90],[82,8,90],[82,8,90],[82,8,90],[90,12,90],[90,12,90],[90,12,90],[90,12,90],[90,12,90],[99,12,90],[99,12,90],[99,12,90],[99,16,90],[107,16,90],[107,16,90],[107,16,90],[107,16,90],[115,16,90],[115,16,90],[115,16,90],[115,16,90],[123,20,90],[123,20,90],[123,20,90],[123,20,90],[123,20,90],[132,20,90],[132,20,90],[132,20,90],[132,24,90],[140,24,90],[140,24,90],[140,24,90],[140,24,90],[148,24,90],[148,24,90],[148,24,90],[148,24,90],[156,28,90],[156,28,90],[156,28,90],[156,28,90],[156,28,90],[165,28,90],[165,32,90],[165,32,82],[165,32,82],[165,32,82],[165,36,82],[173,36,82],[173,36,82],[173,36,82],[173,40,82],[173,40,74],[173,40,74],[181,40,74],[181,45,74],[181,45,74],[181,45,74],[181,49,74],[181,49,66],[181,49,66],[189,49,66],[189,53,66],[189,53,66],[189,53,66],[189,53,66],[189,57,66],[197,57,58],[197,57,58],[197,57,58],[197,61,58],[197,61,58],[197,61,58],[197,65,58],[206,65,49],[206,65,49],[206,65,49],[206,69,49],[206,69,49],[206,69,49],[214,69,49],[214,73,49],[214,73,41],[214,73,41],[214,73,41],[214,77,41],[222,77,41],[222,77,41],[222,81,41],[222,81,33],[222,81,33],[222,81,33],[222,85,33],[230,85,33],[230,85,33],[230,85,33],[230,89,33],[230,89,25],[230,89,25],[230,93,25],[230,93,25],[239,97,25],[239,101,25],[239,101,25],[239,105,25],[239,105,25],[239,109,25],[239,109,25],[239,113,25],[239,113,25],[239,117,25],[239,121,25],[239,121,25],[239,125,25],[247,125,25],[247,130,25],[247,130,25],[247,134,25],[247,134,25],[247,138,25],[247,138,25],[247,142,25],[247,146,25],[247,146,25],[247,150,25],[247,150,25],[247,154,25],[255,154,25],[255,158,25],[255,158,25],[255,162,25],[255,166,25],[255,166,25],[255,170,25],[255,170,25],[255,174,25],[255,174,25],[255,178,25],[255,178,25],[255,182,33],[255,186,41],[255,186,41],[255,190,49],[255,190,58],[255,194,66],[255,198,66],[255,198,74],[255,202,82],[255,206,90],[255,206,99],[255,210,99],[255,210,107],[255,215,115],[255,219,123],[255,219,123],[255,223,132],[255,223,140],[255,227,148],[255,231,156],[255,231,156],[255,235,165],[255,235,173],[255,239,181],[255,243,181],[255,243,189],[255,247,197],[255,251,206],[255,251,214],[255,166,0],[0,255,255]];
-</script>
 <script src="/mag.js"></script>
 <script>
 const el = id => document.getElementById(id);
-let paused = false, smooth = true, renderCount = 0;
 
-/* 调色板 → 小端 ABGR */
-const LUT = new Uint32Array(256);
-for (let i = 0; i < 256; i++) {
-  const c = PAL[i] || [0, 0, 0];
-  LUT[i] = (255 << 24) | (c[2] << 16) | (c[1] << 8) | c[0];
-}
-(function paintColorbar() {
-  const n = 256, w = 4, cv = document.createElement('canvas');
-  cv.width = n * w; cv.height = 12;
-  const g = cv.getContext('2d'), im = g.createImageData(cv.width, cv.height);
-  for (let x = 0; x < n * w; x++) {
-    const c = PAL[Math.floor(x / w)] || [0, 0, 0];
-    for (let y = 0; y < cv.height; y++) {
-      const o = (y * cv.width + x) * 4;
-      im.data[o] = c[0]; im.data[o + 1] = c[1]; im.data[o + 2] = c[2]; im.data[o + 3] = 255;
-    }
+/* 热成像状态文字：th=1 最近 3 秒内有新帧 → 正在成像 */
+function paintThermal(o) {
+  const e = el('st-th');
+  if (!e) return;
+  if (o.th) {
+    e.textContent = '已连接 · 正在成像';
+    e.className = 'v ok';
+  } else if (o.frames > 0) {
+    e.textContent = '已连接 · 暂无新帧（' + (o.fage >= 0 ? o.fage + ' 秒前' : '--') + '）';
+    e.className = 'v warn';
+  } else {
+    e.textContent = '未检测到热成像（无图像）';
+    e.className = 'v warn';
   }
-  g.putImageData(im, 0, 0);
-  el('colorbar').style.backgroundImage = 'url(' + cv.toDataURL() + ')';
-})();
-
-/* 热像取帧：直接 GET /frame.raw 拿 160×120=19200 字节原始索引。
- * 不再走「base64 + JSON」的 25KB WebSocket 文本帧——那条路在手机弱信号下
- * 会被截成半帧，画面上就是横条纹/乱码。二进制接口没有编码开销，也不会被截。 */
-let inflight = false;
-function paint(u8, w, h) {
-  const cv = el('cvThermal'), ctx = cv.getContext('2d');
-  if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; }
-  const img = ctx.createImageData(w, h), buf = new Uint32Array(img.data.buffer);
-  for (let i = 0; i < w * h; i++) buf[i] = LUT[u8[i]];
-  ctx.putImageData(img, 0, 0);
-  renderCount++;
-  el('scrHint').textContent = '已渲染 ' + renderCount + ' 帧';
 }
 
-async function pollFrame() {
-  if (paused || inflight) return;
-  inflight = true;
-  try {
-    const r = await fetch('/frame.raw', { cache: 'no-store' });
-    if (!r.ok) throw new Error('HTTP ' + r.status);
-    const w = +(r.headers.get('X-W') || 160), h = +(r.headers.get('X-H') || 120);
-    const dir = +(r.headers.get('X-Dir') || 0);
-    const u8 = new Uint8Array(await r.arrayBuffer());
-    if (u8.length !== w * h) { MAG.log('E', '帧长度不符 ' + u8.length + ' ≠ ' + (w * h)); return; }
-    paint(u8, w, h);
-    el('st-res').textContent = w + '×' + h + ' / ' + (dir * 90) + '°';
-    el('st-frames').textContent = renderCount;
-  } catch (e) {
-    el('scrHint').textContent = '取帧失败：' + (e.message || e);
-  } finally { inflight = false; }
-}
-/* 取帧循环：上一帧画完立刻请求下一帧。
- * 原来是固定 180ms 定时器，那条定时器自己就把网页卡在 5.5fps 了。 */
-async function frameLoop() {
-  await pollFrame();
-  setTimeout(frameLoop, paused ? 300 : 0);
-}
-frameLoop();
-
-/* 状态每秒拉一次：温度、帧率、继电器、电机、IP、WiFi/Key 都在这条 JSON 里 */
+/* 状态每秒拉一次：热成像是否在成像、温度、帧率、继电器、电机、IP、WiFi/Key */
 setInterval(() => {
   fetch('/api/status', { cache: 'no-store' })
-    .then(r => r.json()).then(MAG.applyStatus).catch(() => {});
+    .then(r => r.json()).then(o => { MAG.applyStatus(o); paintThermal(o); }).catch(() => {});
 }, 1000);
-
-el('btnPause').onclick = () => {
-  paused = !paused;
-  el('btnPause').textContent = paused ? '继续' : '暂停';
-  el('btnPause').className = paused ? 'primary' : '';
-};
-el('btnSmooth').onclick = () => {
-  smooth = !smooth;
-  el('cvThermal').style.imageRendering = smooth ? 'auto' : 'pixelated';
-};
-el('btnShot').onclick = () => {
-  const a = document.createElement('a');
-  a.download = 'mag160_' + new Date().toISOString().replace(/[:.]/g, '-') + '.png';
-  a.href = el('cvThermal').toDataURL('image/png');
-  a.click();
-};
 
 /* 日志筛选 */
 el('logLevel').onchange = MAG.rerenderLogs;
@@ -198,8 +130,8 @@ MAG.autoStart();
 fetch('/api/status', { cache: 'no-store' }).then(r => r.json()).then(o => {
   MAG.state.wifi = !!o.wifi; MAG.state.key = !!o.key;
   MAG.updateBanner();
+  paintThermal(o);
 }).catch(() => { });
 </script>
 </body>
 </html>
-

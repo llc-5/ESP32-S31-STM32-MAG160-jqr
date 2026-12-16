@@ -9,15 +9,14 @@
  *   4. 多客户端：主页面看画面、控制页同时操作，互不踢人（最多 4 个）。
  *
  * 路由：
- *   GET  /            主页面：热像 + 日志
+ *   GET  /            主页面：热像状态摘要 + 日志（热像画面只在本地屏显示）
  *   GET  /control     控制页：继电器 + 电机 + 语音状态
  *   GET  /config      配置页：WiFi + AI Key
  *   GET  /style.css   公共样式
  *   GET  /mag.js      公共脚本
  *   POST /api/config  保存配置（ssid 可留空，只改 AI Key 也能存）
- *   GET  /api/status  状态（配网页轮询拿 IP）
- *   GET  /frame.raw   最近一帧索引图（原始 160×120 字节，尺寸走 X-W/X-H 头）
- *   GET  /ws          WebSocket：状态 / ACK / 日志 / 语音（大帧不再走 WS）
+ *   GET  /api/status  状态（含热成像是否在成像 th / fage）
+ *   GET  /ws          WebSocket：状态 / ACK / 日志 / 语音（不传帧）
  *   GET  /（星号兜底）  旧地址（/index.html 等）302 回正规路由，
  *                     其余返回带链接和本机 IP 的 404 页
  * ========================================================================== */
@@ -130,13 +129,13 @@ static uint32_t s_frames;
 static volatile bool s_relay_on;
 static volatile uint8_t s_motor;          /* 1 前进 2 后退 3 左转 4 右转 0 停 */
 
-/* 最近一帧的原始索引值（网页用 GET /frame.raw 取走）。
- * 不走 WebSocket：19.2KB 的帧转 base64 + JSON 要 ~25.7KB，
- * 移动端弱信号下容易半截，画面就成乱码；改成一个独立二进制接口。 */
-static uint8_t  s_frame_buf[160 * 120];
+/* 热成像最近一帧的状态摘要：只通过 /api/status 上报「有没有在成像」，
+ * 整帧索引图不再传给网页（热像画面只显示在本地 LCD 屏上）。
+ * 之前网页 /frame.raw 以 13fps 连续拉 19.2KB/帧 ≈ 250KB/s，把 WiFi 发送队列
+ * 长期占满，导致 ASR 上传卡死、页面加载慢。 */
 static volatile uint16_t s_fr_w = 160, s_fr_h = 120;
 static volatile uint8_t  s_fr_dir;
-static volatile uint32_t s_fr_seq;
+static volatile int64_t  s_last_frame_us;   /* 最近一帧热像数据到达的时刻；0=还没收到过 */
 
 /* 当前配置 */
 static char s_ssid[33];
@@ -559,12 +558,19 @@ static esp_err_t favicon_handler(httpd_req_t *req)
 /* 实时状态：配网页保存后靠它拿到设备新 IP */
 static esp_err_t api_status_get(httpd_req_t *req)
 {
-    char buf[520];
+    char buf[560];
+    /* th/fage：热成像是否在成像。th=1 表示最近 3 秒内收到过新帧；fage=距最近一帧的秒数（-1=从没收到） */
+    int fage = -1;
+    int th = 0;
+    if (s_last_frame_us > 0) {
+        fage = (int)((esp_timer_get_time() - s_last_frame_us) / 1000000);
+        th = (fage <= 3) ? 1 : 0;
+    }
     snprintf(buf, sizeof(buf),
              "{\"sta\":%d,\"ip\":\"%s\",\"ssid\":\"%s\",\"wifi\":%d,"
              "\"key\":%d,\"ai\":%d,\"host\":\"%s\",\"relay\":%d,\"motor\":%d,"
              "\"fps\":%.1f,\"tmax\":%d,\"tmin\":%d,\"fpa\":%lu,"
-             "\"w\":%d,\"h\":%d,\"dir\":%d,\"frames\":%lu,\"sip\":\"%s\"}",
+             "\"w\":%d,\"h\":%d,\"dir\":%d,\"frames\":%lu,\"th\":%d,\"fage\":%d,\"sip\":\"%s\"}",
              s_sta_connected ? 1 : 0, s_ip_str,
              s_has_config ? s_ssid : "",
              s_sta_connected ? 1 : 0, s_apikey[0] ? 1 : 0,
@@ -572,7 +578,7 @@ static esp_err_t api_status_get(httpd_req_t *req)
              s_aihost, s_relay_on ? 1 : 0, s_motor,
              s_last_fps, (int)s_last_tmax, (int)s_last_tmin,
              (unsigned long)s_last_fpa, s_last_w, s_last_h, s_last_dir,
-             (unsigned long)s_frames, s_static_ip);
+             (unsigned long)s_frames, th, fage, s_static_ip);
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     httpd_resp_sendstr(req, buf);
@@ -1292,27 +1298,7 @@ static esp_err_t api_chat_get(httpd_req_t *req)
     return ESP_OK;
 }
 
-/* ---- 最近一帧：原始 8bit 索引，尺寸/方向/序号走响应头 ---- */
-static esp_err_t frame_raw_handler(httpd_req_t *req)
-{
-    /* 注意：httpd_resp_set_hdr 只保存指针，不拷贝内容，
-     * 所以每个头必须有独立的缓冲区，否则四个头会指向同一块内存。 */
-    char hw[8], hh[8], hd[8], hs[12];
-    uint16_t w = s_fr_w, h = s_fr_h;
-
-    snprintf(hw, sizeof hw, "%u", (unsigned)w);
-    snprintf(hh, sizeof hh, "%u", (unsigned)h);
-    snprintf(hd, sizeof hd, "%u", (unsigned)s_fr_dir);
-    snprintf(hs, sizeof hs, "%u", (unsigned)s_fr_seq);
-
-    httpd_resp_set_type(req, "application/octet-stream");
-    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-    httpd_resp_set_hdr(req, "X-W", hw);
-    httpd_resp_set_hdr(req, "X-H", hh);
-    httpd_resp_set_hdr(req, "X-Dir", hd);
-    httpd_resp_set_hdr(req, "X-Seq", hs);
-    return httpd_resp_send(req, (const char *)s_frame_buf, (ssize_t)((uint32_t)w * h));
-}
+/* ---- 网页取热像画面的接口已移除：热像只在本地屏显示，网页只看状态 ---- */
 
 /* ---- 兜底：旧地址重定向，其余给一页带链接和本机 IP 的 404 ---- */
 static esp_err_t fallback_handler(httpd_req_t *req)
@@ -1360,9 +1346,6 @@ static esp_err_t fallback_handler(httpd_req_t *req)
     return index_handler(req);
 }
 
-static httpd_uri_t uri_frame = {
-    .uri = "/frame.raw", .method = HTTP_GET, .handler = frame_raw_handler, .user_ctx = NULL,
-};
 static httpd_uri_t uri_fallback = {
     .uri = "/*", .method = HTTP_GET, .handler = fallback_handler, .user_ctx = NULL,
 };
@@ -1392,7 +1375,7 @@ static void start_http(void)
         &uri_favicon, &uri_api_cfg, &uri_api_status, &uri_ws,
     &uri_chat, &uri_chat_html, &uri_api_chat, &uri_api_say, &uri_api_asrtest, &uri_api_nettest, &uri_api_audio, &uri_api_ai, &uri_api_net,
     &uri_api_tlstest,
-        &uri_frame, &uri_fallback,          /* 兜底必须放最后 */
+        &uri_fallback,          /* 兜底必须放最后 */
     };
     for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); i++) {
         err = httpd_register_uri_handler(s_httpd, uris[i]);
@@ -1646,15 +1629,12 @@ void web_monitor_push_frame(const uint8_t *idx, uint8_t dir,
                             int32_t tmax, int32_t tmin,
                             uint32_t fpa, float fps)
 {
+    (void)idx;                 /* 不再保存整帧图，只记状态摘要 */
     s_last_tmax = tmax; s_last_tmin = tmin; s_last_fpa = fpa;
     s_last_fps = fps; s_last_dir = dir; s_last_w = w; s_last_h = h;
     s_frames++;
-
-    uint32_t n = (uint32_t)w * (uint32_t)h;
-    if (n > sizeof(s_frame_buf)) n = sizeof(s_frame_buf);
-    memcpy(s_frame_buf, idx, n);
     s_fr_w = w; s_fr_h = h; s_fr_dir = dir;
-    s_fr_seq++;
+    s_last_frame_us = esp_timer_get_time();
 }
 
 /* ---------------------------------------------------------------------------

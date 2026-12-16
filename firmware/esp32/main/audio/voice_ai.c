@@ -53,7 +53,7 @@ static const char *TAG = "VAI";
 /* ---- 唤醒词 ----
  * 支持多个：原本叫「小热」，用户后来把助手名字改成「老傻子」，两个都认。 */
 static const char *const WAKE_WORDS[] = { "小热", "老傻子", NULL };
-#define WAKE_WINDOW_US   (15LL * 1000 * 1000)      /* 唤醒后 15 秒内可下命令 */
+#define SESSION_IDLE_US  (30LL * 1000 * 1000)      /* 连续对话：每轮交互结束后 30 秒内可直接接着说，静默超时才退出会话 */
 #define NVS_NS_LOCAL     "magcfg"
 #define KEY_ANNOUNCED    "anncd"
 
@@ -279,6 +279,8 @@ static void play_prompt(const int16_t *mono, unsigned n)
     if (!fail) s_play_done++;
 }
 
+static bool play_prompt_file(const char *path);
+
 /* 播放结束后的「回声冷却」：喇叭声会绕回麦克风，且 I2S RX 队列里还压着几十毫秒的数据。
  * 这里不做识别，直接把这批数据读掉扔掉，等冷却时间过去再恢复 VAD，
  * 否则每次播完都会立刻「检测到说话」→ 上送一段自己的回声 → 白占 20 多秒把链路堵死。 */
@@ -351,8 +353,10 @@ static void prompt_task(void *arg)
         if (kind == 1) {
             ESP_LOGI(TAG, "播放提示音「配置完成咯」");
             play_prompt(VOICE_CFG_DONE, VOICE_CFG_DONE_SAMPLES);
+        } else if (play_prompt_file("/spiffs/boot.wav")) {
+            ESP_LOGI(TAG, "播放开机提示音（自定义录音 /spiffs/boot.wav）");
         } else {
-            ESP_LOGI(TAG, "播放提示音「早上好」");
+            ESP_LOGW(TAG, "自定义开机提示音不可用，回退内置「早上好」");
             play_prompt(VOICE_GOOD_MORNING, VOICE_GOOD_MORNING_SAMPLES);
         }
         ESP_LOGI(TAG, "提示音播放结束");
@@ -405,21 +409,20 @@ static int cloud_asr(const uint8_t *wav, int bytes, const char *key, const char 
             break;
         }
         if (esp_http_client_write(cli, head, strlen(head)) <= 0) break;
-        /* 分块送音频：每次只写 1KB、写完歇 40ms。
-         * 实测（/api/nettest 限速实验）：不限速连发几 KB 后 lwIP 发段会被 WiFi TX
-         * 拒绝（TF_NAGLEMEMERR，连接假死）；按 1KB/40ms 限速后 58KB 可稳定送完。
-         * 一次性把 40KB 全塞给 esp_http_client_write 也会被 TLS 层判错（-132）。 */
+        /* 分块送音频：4KB 一块，不再限速。
+         * 之前 WiFi TX 被网页热像帧（~250KB/s）占满，连发几 KB 就卡死，只能按
+         * 1KB/100ms 磨；去掉网页热像传输后实测裸 TCP 58KB 不限速也能稳定发完，
+         * 这里恢复 4KB 分块直发（一次全塞会被 TLS 层判错 -132，必须分块）。 */
         {
             int sent = 0;
             while (sent < bytes) {
-                int step = (bytes - sent > 1024) ? 1024 : (bytes - sent);
+                int step = (bytes - sent > 4096) ? 4096 : (bytes - sent);
                 int w = esp_http_client_write(cli, (const char *)wav + sent, step);
                 if (w <= 0) {
                     ESP_LOGW(TAG, "音频写失败：已送 %d/%d 字节（ret=%d）", sent, bytes, w);
                     break;
                 }
                 sent += w;
-                vTaskDelay(pdMS_TO_TICKS(100));
             }
             if (sent != bytes) { break; }
             ESP_LOGI(TAG, "音频已送完 %d 字节", sent);
@@ -517,8 +520,8 @@ static void handle_utterance(int samples, int64_t t_end)
         /* 窗口从「ASR 回来、提示音响起」这一刻开始算 15 秒：
          * 上传加了限速后一次 ASR 往返要 6~8 秒，以前按「说完的时刻 + 12 秒」算，
          * 用户听到提示音时窗口只剩 4 秒左右，第二句还没说完就过期了。 */
-        s_awake_until = esp_timer_get_time() + WAKE_WINDOW_US;
-        ESP_LOGI(TAG, "唤醒词「%s」命中，%d 秒内可下命令", wk, (int)(WAKE_WINDOW_US / 1000000));
+        s_awake_until = esp_timer_get_time() + SESSION_IDLE_US;
+        ESP_LOGI(TAG, "唤醒词「%s」命中，开启连续对话会话", wk);
     }
     /* 用「说完那句话的时刻」和窗口比，而不是 ASR 返回后的现在：
      * ASR 一次往返要 1~4 秒，按现在算，用户刚说完问题窗口就可能已经过期。 */
@@ -534,14 +537,16 @@ static void handle_utterance(int samples, int64_t t_end)
             web_monitor_push_voice(text, "wake", 1);
             /* 用 TTS 念一句回应（播完内部已做 500ms 静默 + 丢回声） */
             wake_reply_tts(key, host);
-            /* 窗口从回应播完这一刻开始算 15 秒，给用户留足开口时间 */
-            s_awake_until = esp_timer_get_time() + WAKE_WINDOW_US;
-            ESP_LOGI(TAG, "开始聆听命令（%d 秒窗口）", (int)(WAKE_WINDOW_US / 1000000));
+            /* 会话从回应播完这一刻开始计时，连续对话期间每轮交互后都会续期 */
+            s_awake_until = esp_timer_get_time() + SESSION_IDLE_US;
+            ESP_LOGI(TAG, "开始连续对话会话（静默 %d 秒后退出）", (int)(SESSION_IDLE_US / 1000000));
         } else if (awake) {
-            /* 唤醒窗口内、又不是固定命令 → 交给大模型自由对话 + 动作规划 */
-            s_awake_until = 0;          /* 一次唤醒只用一句话，下一句要重新叫名字 */
+            /* 会话内、又不是固定命令 → 交给大模型自由对话 + 动作规划；
+             * 回答播完后会话继续有效（续期），下一句不用再叫唤醒词 */
             ESP_LOGI(TAG, "交给 AI：「%s」", text);
             ai_talk(key, host, text);
+            s_awake_until = esp_timer_get_time() + SESSION_IDLE_US;
+            ESP_LOGI(TAG, "本轮结束，继续聆听（%d 秒内可直接说话）", (int)(SESSION_IDLE_US / 1000000));
         } else {
             ESP_LOGW(TAG, "没匹配到命令，且未唤醒 → 忽略（先说「小热」或「老傻子」）");
             web_monitor_push_voice(text, "未唤醒", 0);
@@ -556,8 +561,6 @@ static void handle_utterance(int samples, int64_t t_end)
         voice_mute_after_play();
         return;
     }
-    s_awake_until = 0;                  /* 这句已经用掉了 */
-
     uint8_t res = 0xff;
     esp_err_t e = cmd_link_send_arg(RULES[r].cmd, 0, &res);
     bool ok = (e == ESP_OK && res == CMD_RESULT_OK);
@@ -572,6 +575,9 @@ static void handle_utterance(int samples, int64_t t_end)
     }
     voice_mute_after_play();
     web_monitor_push_voice(text, RULES[r].name, ok ? 1 : 0);
+    /* 连续对话：执行完这条命令后会话续期，下一句可直接说 */
+    s_awake_until = esp_timer_get_time() + SESSION_IDLE_US;
+    ESP_LOGI(TAG, "命令完成，继续聆听（%d 秒内可直接说话）", (int)(SESSION_IDLE_US / 1000000));
 }
 
 /* ============================================================================
@@ -705,6 +711,87 @@ static esp_err_t tts_play_cb(const int16_t *pcm, int samples)
         return err;
     }
     return ESP_OK;
+}
+
+/* 从 SPIFFS 流式播一段 WAV（16kHz 单声道 16bit PCM）作为开机提示音：
+ * 文件里可以放任意长度的自定义录音（不必再转成 C 数组塞进固件）。
+
+ * 返回 true=确实播放过；false=文件缺失/格式不对（调用方回退内置提示音）。 */
+static bool play_prompt_file(const char *path)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        ESP_LOGW(TAG, "打开 %s 失败", path);
+        return false;
+    }
+
+    /* 解析 RIFF 头，定位 data 块 */
+    uint8_t hdr[12];
+    if (fread(hdr, 1, 12, f) != 12 || memcmp(hdr, "RIFF", 4) != 0 ||
+        memcmp(hdr + 8, "WAVE", 4) != 0 || fseek(f, 12, SEEK_SET) != 0) {
+        ESP_LOGW(TAG, "%s 不是合法 WAV", path);
+        fclose(f);
+        return false;
+    }
+    bool got_data = false;
+    for (int g = 0; g < 8; g++) {
+        uint8_t ch[8];
+        if (fread(ch, 1, 8, f) != 8) break;
+        uint32_t sz = (uint32_t)ch[4] | ((uint32_t)ch[5] << 8) |
+                      ((uint32_t)ch[6] << 16) | ((uint32_t)ch[7] << 24);
+        if (memcmp(ch, "data", 4) == 0) { got_data = true; break; }
+        if (fseek(f, (long)sz + (long)(sz & 1), SEEK_CUR) != 0) break;
+    }
+    if (!got_data) {
+        ESP_LOGW(TAG, "%s 找不到 data 块", path);
+        fclose(f);
+        return false;
+    }
+
+    static int16_t s_fp_mono[1600];
+    ESP_LOGI(TAG, "播报开始（自定义录音）：%s", path);
+    int64_t t0 = esp_timer_get_time();
+
+    if (s_play_lock) {
+        xSemaphoreTake(s_play_lock, portMAX_DELAY);
+    }
+    s_playing = true;
+    s_play_t0 = esp_timer_get_time();
+    ba_set_volume(100);
+    ba_keepalive_pause(true);
+
+    int total = 0, fail = 0;
+    for (;;) {
+        size_t got = fread(s_fp_mono, 1, sizeof(s_fp_mono), f) / sizeof(int16_t);
+        if (got == 0) break;
+        for (size_t i = 0; i < got; i++) {
+            s_tts_st[i * 2]     = s_fp_mono[i];
+            s_tts_st[i * 2 + 1] = s_fp_mono[i];
+        }
+        if (ba_play_push(s_tts_st, (int)got) != ESP_OK) {
+            ESP_LOGW(TAG, "自定义提示音写 I2S 失败，已播 %d 样本", total);
+            fail = 1;
+            break;
+        }
+        total += (int)got;
+    }
+    fclose(f);
+
+    vTaskDelay(pdMS_TO_TICKS(120));
+    ba_keepalive_pause(false);
+    voice_mute_after_play();
+    s_playing = false;
+    if (s_play_lock) {
+        xSemaphoreGive(s_play_lock);
+    }
+
+    s_play_blocks = total / 1600 + 1;
+    s_play_ms = (int)((esp_timer_get_time() - t0) / 1000);
+    s_play_fail = fail;
+    if (!fail) s_play_done++;
+    ESP_LOGI(TAG, "自定义提示音播完：%d 样本 / %.2f 秒，耗时 %.2f 秒",
+             total, (float)total / VA_SR, (double)(esp_timer_get_time() - t0) / 1e6);
+    return true;
 }
 
 /* 唤醒后的语音回应：不走大模型，直接用 TTS 念一句固定话术 */
@@ -867,10 +954,11 @@ static void voice_task(void *arg)
         }
 
         /* 提示音正在播：不采集，免得把喇叭声当成用户说话。
-         * 8 秒兜底：万一播报链路出问题没回来，识别也必须恢复，绝不能跟着一起停摆。 */
+         * 20 秒兜底：自定义开机提示音最长约十几秒，别播到一半被强行切开；
+         * 万一播报链路出问题没回来，识别也必须恢复，绝不能跟着一起停摆。 */
         if (s_playing) {
-            if (esp_timer_get_time() - s_play_t0 > 8LL * 1000 * 1000) {
-                ESP_LOGW(TAG, "播报超时 8 秒，强制恢复识别");
+            if (esp_timer_get_time() - s_play_t0 > 20LL * 1000 * 1000) {
+                ESP_LOGW(TAG, "播报超时 20 秒，强制恢复识别");
                 s_playing = false;
                 s_play_fail = 1;
             } else {
