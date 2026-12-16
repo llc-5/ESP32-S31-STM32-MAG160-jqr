@@ -50,9 +50,10 @@ static const char *TAG = "VAI";
 #define VAD_END_CHUNKS   12                        /* 240ms 静音算说完 */
 #define VAD_MIN_MS       400
 
-/* ---- 唤醒词 ---- */
-#define WAKE_WORD        "小热"
-#define WAKE_WINDOW_US   (5LL * 1000 * 1000)       /* 唤醒后 5 秒内可下命令 */
+/* ---- 唤醒词 ----
+ * 支持多个：原本叫「小热」，用户后来把助手名字改成「老傻子」，两个都认。 */
+static const char *const WAKE_WORDS[] = { "小热", "老傻子", NULL };
+#define WAKE_WINDOW_US   (12LL * 1000 * 1000)      /* 唤醒后 12 秒内可下命令 */
 #define NVS_NS_LOCAL     "magcfg"
 #define KEY_ANNOUNCED    "anncd"
 
@@ -63,6 +64,9 @@ static void voice_mute_after_play(void);
 static volatile int  s_say_kind;                   /* 0=无 1=配置完成 2=早上好；由提示音任务消费 */
 static volatile bool s_ask_pending;                /* 网页手动发起的一轮 AI 对话在排队 */
 static char          s_ask_text[160];
+static volatile bool s_asr_test_pending;           /* /api/asrtest 自测请求 */
+static volatile int  s_asr_test_rc = -2;           /* 上次自测结果：-2=没跑过 */
+static char          s_asr_test_text[160];
 static int64_t s_awake_until;                      /* 命令窗口截止时刻，单位 us */
 /* 播报统计：给网页 /api/say 回显，用来确认提示音真的放完了 */
 static volatile int s_play_done;                   /* 成功完成次数 */
@@ -375,10 +379,10 @@ static int cloud_asr(const uint8_t *wav, int bytes, const char *key, const char 
     esp_http_client_config_t cfg = {
         .url = url,
         .method = HTTP_METHOD_POST,
-        .timeout_ms = 8000,      /* 别用 20 秒：连不上时会把整个语音任务堵死 */
+        .timeout_ms = 30000,     /* 参考工程 asr_client.c 用 40000：上传卡住时手别太快放弃 */
         .buffer_size = 4096,
-        .buffer_size_tx = 4096,
         .crt_bundle_attach = esp_crt_bundle_attach,
+        .keep_alive_enable = false,
     };
     esp_http_client_handle_t cli = esp_http_client_init(&cfg);
     if (!cli) { ESP_LOGE(TAG, "http client 创建失败"); return -1; }
@@ -401,18 +405,21 @@ static int cloud_asr(const uint8_t *wav, int bytes, const char *key, const char 
             break;
         }
         if (esp_http_client_write(cli, head, strlen(head)) <= 0) break;
-        /* 分块送音频：一次性 esp_http_client_write 传 40KB 以上会被 TLS 层直接判错
-         * （实测返回 -132，只写了 0 字节）。2KB 一块最稳。 */
+        /* 分块送音频：每次只写 1KB、写完歇 40ms。
+         * 实测（/api/nettest 限速实验）：不限速连发几 KB 后 lwIP 发段会被 WiFi TX
+         * 拒绝（TF_NAGLEMEMERR，连接假死）；按 1KB/40ms 限速后 58KB 可稳定送完。
+         * 一次性把 40KB 全塞给 esp_http_client_write 也会被 TLS 层判错（-132）。 */
         {
             int sent = 0;
             while (sent < bytes) {
-                int step = (bytes - sent > 512) ? 512 : (bytes - sent);
+                int step = (bytes - sent > 1024) ? 1024 : (bytes - sent);
                 int w = esp_http_client_write(cli, (const char *)wav + sent, step);
                 if (w <= 0) {
                     ESP_LOGW(TAG, "音频写失败：已送 %d/%d 字节（ret=%d）", sent, bytes, w);
                     break;
                 }
                 sent += w;
+                vTaskDelay(pdMS_TO_TICKS(100));
             }
             if (sent != bytes) { break; }
             ESP_LOGI(TAG, "音频已送完 %d 字节", sent);
@@ -466,7 +473,7 @@ static void heap_dbg(const char *where)
 /* AI 对话（定义在 handle_utterance 之后，这里先声明） */
 static void ai_talk(const char *key, const char *host, const char *text);
 
-static void handle_utterance(int samples)
+static void handle_utterance(int samples, int64_t t_end)
 {
     const char *key  = web_monitor_api_key();
     const char *host = web_monitor_ai_host();
@@ -481,51 +488,66 @@ static void handle_utterance(int samples)
     char text[160] = {0};
     heap_dbg("ASR 前");
     if (cloud_asr(s_wav, bytes, key, host, text, sizeof(text)) != 0) {
-        heap_dbg("ASR 失败后");
-        ba_play_tone(400, 160, 6000);
-        return;
+        /* 偶发的网络抖动（上传到 3KB 卡住 / 连接超时）重试一次再判失败 */
+        ESP_LOGW(TAG, "ASR 第一次没成功，重试一次");
+        heap_dbg("ASR 第一次失败后");
+        if (cloud_asr(s_wav, bytes, key, host, text, sizeof(text)) != 0) {
+            heap_dbg("ASR 失败后");
+            ba_play_tone(400, 160, 6000);
+            return;
+        }
     }
 
     strncpy(s_last_text, text, sizeof(s_last_text) - 1);
     heap_dbg("ASR 成功后");
     ESP_LOGI(TAG, "识别结果：「%s」", text);
 
-    /* ---- 唤醒词门控：命中才打开 5 秒命令窗口，窗口外一律不执行 ---- */
+    /* ---- 唤醒词门控：命中才打开 12 秒命令窗口，窗口外一律不执行 ---- */
     char norm[200];
     normalize(text, norm, sizeof(norm));
-    bool woke = (norm[0] != 0 && strstr(norm, WAKE_WORD) != NULL);
-    if (woke) {
-        s_awake_until = esp_timer_get_time() + WAKE_WINDOW_US;
-        ESP_LOGI(TAG, "唤醒词「" WAKE_WORD "」命中，5 秒内可下命令");
+    const char *wk = NULL;
+    if (norm[0] != 0) {
+        for (int i = 0; WAKE_WORDS[i]; i++) {
+            if (strstr(norm, WAKE_WORDS[i]) != NULL) { wk = WAKE_WORDS[i]; break; }
+        }
     }
-    bool awake = (esp_timer_get_time() < s_awake_until);
+    bool woke = (wk != NULL);
+    if (woke) {
+        s_awake_until = t_end + WAKE_WINDOW_US;
+        ESP_LOGI(TAG, "唤醒词「%s」命中，12 秒内可下命令", wk);
+    }
+    /* 用「说完那句话的时刻」和窗口比，而不是 ASR 返回后的现在：
+     * ASR 一次往返要 1~4 秒，按现在算，用户刚说完问题窗口就可能已经过期。 */
+    bool awake = (t_end < s_awake_until);
 
     int r = match_rule(text);
 
     if (r < 0) {
-        /* 只说了唤醒词（"小热"）：开门，不浪费一次对话 */
-        bool pure_wake = woke && strlen(norm) <= strlen(WAKE_WORD) + 3;
+        /* 只说了唤醒词（"小热"/"老傻子"）：开门，不浪费一次对话 */
+        bool pure_wake = woke && strlen(norm) <= strlen(wk) + 3;
         if (pure_wake) {
             ESP_LOGI(TAG, "已唤醒，等你说命令");
             ba_play_tone(1200, 70, 6000);
             web_monitor_push_voice(text, "wake", 1);
         } else if (awake) {
             /* 唤醒窗口内、又不是固定命令 → 交给大模型自由对话 + 动作规划 */
+            s_awake_until = 0;          /* 一次唤醒只用一句话，下一句要重新叫名字 */
             ESP_LOGI(TAG, "交给 AI：「%s」", text);
             ai_talk(key, host, text);
         } else {
-            ESP_LOGW(TAG, "没匹配到命令，且未唤醒 → 忽略（先说「" WAKE_WORD "」）");
+            ESP_LOGW(TAG, "没匹配到命令，且未唤醒 → 忽略（先说「小热」或「老傻子」）");
             web_monitor_push_voice(text, "未唤醒", 0);
         }
         return;
     }
 
     if (!awake) {
-        ESP_LOGW(TAG, "未唤醒，忽略命令「%s」（先说「" WAKE_WORD "」）", text);
+        ESP_LOGW(TAG, "未唤醒，忽略命令「%s」（先说「小热」或「老傻子」）", text);
         web_monitor_push_voice(text, "未唤醒", 0);
         ba_play_tone(500, 120, 5000);
         return;
     }
+    s_awake_until = 0;                  /* 这句已经用掉了 */
 
     uint8_t res = 0xff;
     esp_err_t e = cmd_link_send_arg(RULES[r].cmd, 0, &res);
@@ -821,6 +843,34 @@ static void voice_task(void *arg)
             continue;
         }
 
+        /* /api/asrtest：用内置「早上好」PCM 走一遍真实的 cloud_asr 上传，
+         * 不开麦也能反复验证「上传→识别」这段网络通路（在语音任务里跑，
+         * 不占 httpd 的小栈）。 */
+        if (s_asr_test_pending) {
+            s_asr_test_pending = false;
+            const char *tkey = web_monitor_api_key();
+            const char *thost = web_monitor_ai_host();
+            int rc = -1;
+            s_asr_test_text[0] = 0;
+            if (tkey && tkey[0] && thost && thost[0]) {
+                unsigned ns = VOICE_GOOD_MORNING_SAMPLES;
+                int bytes = 44 + (int)ns * 2;
+                uint8_t *w = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+                if (w) {
+                    wav_header(w, (int)ns);
+                    memcpy(w + 44, VOICE_GOOD_MORNING, ns * 2);
+                    rc = cloud_asr(w, bytes, tkey, thost, s_asr_test_text,
+                                   sizeof(s_asr_test_text));
+                    free(w);
+                } else {
+                    ESP_LOGW(TAG, "ASR 自测：分配 %d 字节失败", bytes);
+                }
+            }
+            s_asr_test_rc = rc;
+            ESP_LOGW(TAG, "ASR 自测 rc=%d text=「%s」", rc, s_asr_test_text);
+            continue;
+        }
+
         if (ba_record_mono(s_chunk, VA_CHUNK) != ESP_OK) {
             vTaskDelay(pdMS_TO_TICKS(20));
             continue;
@@ -890,7 +940,7 @@ static void voice_task(void *arg)
         }
 
         ESP_LOGI(TAG, "一句话结束：%.1f 秒", (float)n / VA_SR);
-        handle_utterance(n);
+        handle_utterance(n, esp_timer_get_time());
 
         n = 0;
         speech_ms = 0;
@@ -946,4 +996,23 @@ bool voice_ai_ask(const char *text)
     s_ask_text[sizeof(s_ask_text) - 1] = '\0';
     s_ask_pending = true;
     return true;
+}
+
+bool voice_ai_asr_test_ask(void)
+{
+    if (s_asr_test_pending) {
+        return false;
+    }
+    s_asr_test_rc = -2;
+    s_asr_test_pending = true;
+    return true;
+}
+
+int voice_ai_asr_test_result(char *out, size_t cap)
+{
+    if (out && cap) {
+        strncpy(out, s_asr_test_text, cap - 1);
+        out[cap - 1] = '\0';
+    }
+    return s_asr_test_rc;
 }

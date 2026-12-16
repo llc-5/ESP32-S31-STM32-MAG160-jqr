@@ -39,6 +39,12 @@ void voice_ai_say_cfg_done(void);
  * ASR 之后的 LLM+TTS 链路）。同样是置标志，真正的网络请求在语音任务里做。 */
 bool voice_ai_ask(const char *text);
 
+/* ASR 上传自测（网页 /api/asrtest 用）：用内置的「早上好」PCM 走一遍真实的
+ * cloud_asr 上传，验证「听到→识别」这段网络通路。异步执行，结果用
+ * voice_ai_asr_test_result 取。 */
+bool voice_ai_asr_test_ask(void);
+int  voice_ai_asr_test_result(char *out, size_t cap);   /* 返回 rc：0 成功 / -2 未跑过 */
+
 /* 播报统计（供网页确认提示音是否真的播完） */
 typedef struct {
     int done;    /* 成功播完的次数 */

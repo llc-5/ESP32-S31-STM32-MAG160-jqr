@@ -30,6 +30,8 @@
 #include <ctype.h>
 #include <stdlib.h>
 #include <time.h>
+#include <errno.h>
+#include <fcntl.h>
 
 #include "lwip/sockets.h"
 #include "lwip/netdb.h"
@@ -47,6 +49,10 @@
 #include "esp_event.h"
 #include "esp_netif.h"
 #include "esp_http_server.h"
+#include "esp_http_client.h"
+#include "lwip/tcp.h"
+#include "lwip/netif.h"
+#include "lwip/priv/tcp_priv.h"
 #include "esp_spiffs.h"
 #if WEB_USE_MDNS
 #include "mdns.h"
@@ -97,6 +103,19 @@ static int s_ws_fd[WS_MAX_CLIENTS];
 static httpd_handle_t s_httpd;
 static SemaphoreHandle_t s_ws_lock;
 static SemaphoreHandle_t s_chat_lock;
+
+/* ---- WebSocket 发送队列 ----
+ * 所有 ws 帧都入队，由单独的 ws_tx 任务统一发。
+ * 不能在 ESP_LOG 钩子或 ws_handler 里直接调 httpd_ws_send_frame_async：
+ * 实测客户端断开时，httpd 会在自己的任务里打一行 W 日志 → 钩子里重入 httpd 的发送
+ * 路径 → 整个 httpd（连带其他任务）卡死，串口再无任何输出。
+ * 队列放 PSRAM（只存字符串）；发送时拷进任务的内部 RAM 栈里再发给 lwIP。 */
+#define WSQ_SLOTS       8
+#define WSQ_LEN         896
+static char           *s_wsq;            /* WSQ_SLOTS * WSQ_LEN，PSRAM */
+static volatile int    s_wsq_head, s_wsq_tail, s_wsq_cnt;
+static SemaphoreHandle_t s_wsq_lock;
+static SemaphoreHandle_t s_wsq_sem;
 
 /* 前置声明：对话页的处理器与 JSON 转义在文件靠后的位置实现 */
 static esp_err_t api_chat_get(httpd_req_t *req);
@@ -292,9 +311,16 @@ static void ws_slot_del(int i)
     s_ws_fd[i] = -1;
 }
 
-static void ws_send_text(const char *s)
+/* 真正往 socket 发一帧：只在 ws_tx 任务里调用（见下方 ws_tx_task） */
+static void ws_send_text_sync(const char *s)
 {
     if (!s_httpd) return;
+
+    /* 只发给 httpd 现在确实还认的 fd：客户端断开后槽位里留的旧 fd 不碰 */
+    int fds[WS_MAX_CLIENTS];
+    size_t nf = WS_MAX_CLIENTS;
+    if (httpd_get_client_list(s_httpd, &nf, fds) != ESP_OK) nf = 0;
+
     xSemaphoreTake(s_ws_lock, portMAX_DELAY);
     httpd_ws_frame_t f = {
         .final = true, .type = HTTPD_WS_TYPE_TEXT,
@@ -302,11 +328,51 @@ static void ws_send_text(const char *s)
     };
     for (int i = 0; i < WS_MAX_CLIENTS; i++) {
         if (s_ws_fd[i] < 0) continue;
+        bool alive = false;
+        for (size_t k = 0; k < nf; k++) {
+            if (fds[k] == s_ws_fd[i]) { alive = true; break; }
+        }
+        if (!alive) { ws_slot_del(i); continue; }
         if (httpd_ws_send_frame_async(s_httpd, s_ws_fd[i], &f) != ESP_OK) {
             ws_slot_del(i);            /* 对端已关，直接踢掉，避免反复报错 */
         }
     }
     xSemaphoreGive(s_ws_lock);
+}
+
+/* 入队即可，调用者（日志钩子 / ws_handler / 语音任务）不会被 socket 发送阻塞 */
+static void ws_send_text(const char *s)
+{
+    if (!s || !s[0] || !s_wsq || !s_wsq_lock) return;
+    if (xSemaphoreTake(s_wsq_lock, pdMS_TO_TICKS(20)) != pdTRUE) return;
+    if (s_wsq_cnt >= WSQ_SLOTS) {
+        /* 满了丢最旧的一条，保证最新消息（对话/语音）能出去 */
+        s_wsq_tail = (s_wsq_tail + 1) % WSQ_SLOTS;
+        s_wsq_cnt--;
+    }
+    char *dst = s_wsq + (size_t)s_wsq_head * WSQ_LEN;
+    strncpy(dst, s, WSQ_LEN - 1);
+    dst[WSQ_LEN - 1] = 0;
+    s_wsq_head = (s_wsq_head + 1) % WSQ_SLOTS;
+    s_wsq_cnt++;
+    xSemaphoreGive(s_wsq_lock);
+    if (s_wsq_sem) xSemaphoreGive(s_wsq_sem);
+}
+
+/* 唯一的 WebSocket 发送任务 */
+static void ws_tx_task(void *arg)
+{
+    static char local[WSQ_LEN];     /* 栈在内部 RAM，发给 lwIP 的缓冲必须是内部 RAM */
+    for (;;) {
+        if (xSemaphoreTake(s_wsq_sem, portMAX_DELAY) != pdTRUE) continue;
+        xSemaphoreTake(s_wsq_lock, portMAX_DELAY);
+        if (s_wsq_cnt <= 0) { xSemaphoreGive(s_wsq_lock); continue; }
+        memcpy(local, s_wsq + (size_t)s_wsq_tail * WSQ_LEN, WSQ_LEN);
+        s_wsq_tail = (s_wsq_tail + 1) % WSQ_SLOTS;
+        s_wsq_cnt--;
+        xSemaphoreGive(s_wsq_lock);
+        ws_send_text_sync(local);
+    }
 }
 
 static void ws_slot_add(int fd)
@@ -400,6 +466,44 @@ static esp_err_t api_say_get(httpd_req_t *req)
     httpd_resp_sendstr(req, buf);
     return ESP_OK;
 }
+/* ASR 上传自测：/api/asrtest 发起（异步，在语音任务里跑），/api/asrtest?r=1 取结果。
+ * 用内置「早上好」PCM 走真实的 cloud_asr 上传，不开麦也能验证识别链路。 */
+static esp_err_t api_asrtest_get(httpd_req_t *req)
+{
+    char qs[32] = {0};
+    bool want_result = false;
+    if (httpd_req_get_url_query_str(req, qs, sizeof(qs)) == ESP_OK) {
+        char v[8] = {0};
+        if (httpd_query_key_value(qs, "r", v, sizeof(v)) == ESP_OK && v[0] == '1') {
+            want_result = true;
+        }
+    }
+    char buf[320];
+    if (!want_result) {
+        bool started = voice_ai_asr_test_ask();
+        snprintf(buf, sizeof(buf), "{\"started\":%d}", started ? 1 : 0);
+    } else {
+        char txt[160] = {0};
+        int rc = voice_ai_asr_test_result(txt, sizeof(txt));
+        /* 文本里可能有引号/反斜杠，转义后再拼 JSON */
+        char esc[280];
+        size_t j = 0;
+        for (size_t i = 0; txt[i] && j + 6 < sizeof(esc); i++) {
+            unsigned char c = (unsigned char)txt[i];
+            if (c == '"' || c == '\\') { esc[j++] = '\\'; esc[j++] = (char)c; }
+            else if (c == '\n') { esc[j++] = '\\'; esc[j++] = 'n'; }
+            else if (c < 0x20) { esc[j++] = ' '; }
+            else esc[j++] = (char)c;
+        }
+        esc[j] = '\0';
+        snprintf(buf, sizeof(buf), "{\"rc\":%d,\"text\":\"%s\"}", rc, esc);
+    }
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_sendstr(req, buf);
+    return ESP_OK;
+}
+
 /* 音频通路诊断：pa=1 才说明功放使能脚真的拉高了。
  * 带 ?lv=0/1 时先设置该电平，用来判断高有效还是低有效。 */
 static esp_err_t api_audio_get(httpd_req_t *req)
@@ -845,6 +949,216 @@ static esp_err_t api_tlstest_get(httpd_req_t *req)
     return ESP_OK;
 }
 
+/* ---- 上传链路诊断：/api/nettest?u=<url>&n=<bytes>&c=<chunk>&t=<ms> ----
+ * 单独起个任务往指定 URL POST 指定字节数，用来分清「上传卡死」在 TCP 还是 TLS。
+ * /api/nettest?r=1 读结果。纯调试接口，不影响正常业务。 */
+static volatile int s_nt_rc = -2;
+static volatile int s_nt_sent = -1;
+static volatile int s_nt_status = -1;
+static char s_nt_url[128];
+static int  s_nt_bytes = 32768;
+static int  s_nt_chunk = 4096;
+static int  s_nt_tmo = 10000;
+static int  s_nt_delay = 0;      /* 每块之间歇几毫秒（d=），测试限速上传 */
+
+/* 裸 TCP 回环测试：u=tcp://<ip>:<port>，连上后把 n 字节按 c 一块发出去，
+ * 同时把对端 echo 回来的字节收下来计数。用来精确看「发到第几字节开始卡、
+ * 回包还收不收得到」。 */
+static void nettest_raw(const char *url)
+{
+    char hp[64];
+    strncpy(hp, url + 6, sizeof(hp) - 1);
+    hp[sizeof(hp) - 1] = 0;
+    char *colon = strchr(hp, ':');
+    if (!colon) { s_nt_rc = -11; return; }
+    *colon = 0;
+    int port = atoi(colon + 1);
+    int total = s_nt_bytes, chunk = s_nt_chunk, tmo = s_nt_tmo;
+
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons((uint16_t)port);
+    sa.sin_addr.s_addr = inet_addr(hp);
+
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) { s_nt_rc = -12; ESP_LOGW(TAG, "nettest raw: socket 失败 errno=%d", errno); return; }
+    if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+        s_nt_rc = -13;
+        ESP_LOGW(TAG, "nettest raw: connect 失败 errno=%d", errno);
+        close(fd);
+        return;
+    }
+    int fl = fcntl(fd, F_GETFL, 0);
+    fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+
+    int sent = 0, got = 0, stall_at = -1, err = 0;
+    uint8_t buf[1024];
+    memset(buf, 0x55, sizeof(buf));
+    int64_t deadline = esp_timer_get_time() + (int64_t)tmo * 1000 * 10;   /* 最多 10 倍 tmo */
+    while (sent < total && esp_timer_get_time() < deadline) {
+        int step = total - sent > chunk ? chunk : (total - sent);
+        if (step > (int)sizeof(buf)) step = (int)sizeof(buf);
+        int w = send(fd, buf, step, 0);
+        if (w > 0) {
+            sent += w;
+            s_nt_sent = sent;
+            if (s_nt_delay > 0) {
+                vTaskDelay(pdMS_TO_TICKS(s_nt_delay));
+            }
+        } else if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+            err = errno;
+            ESP_LOGW(TAG, "nettest raw: send 出错 sent=%d errno=%d", sent, err);
+            break;
+        }
+        /* 收 echo */
+        for (;;) {
+            uint8_t rb[512];
+            int r = recv(fd, rb, sizeof(rb), 0);
+            if (r > 0) { got += r; continue; }
+            if (r == 0) { ESP_LOGW(TAG, "nettest raw: 对端关闭 sent=%d got=%d", sent, got); break; }
+            break;
+        }
+        if (w <= 0) {
+            if (stall_at < 0) {
+                stall_at = sent;
+                ESP_LOGW(TAG, "nettest raw: 发不动了 sent=%d got=%d，等 2 秒看回包", sent, got);
+            }
+            fd_set rf, wf;
+            FD_ZERO(&rf); FD_ZERO(&wf);
+            FD_SET(fd, &rf); FD_SET(fd, &wf);
+            struct timeval tv = { .tv_sec = 2, .tv_usec = 0 };
+            int sr = select(fd + 1, &rf, &wf, NULL, &tv);
+            if (sr == 0) {
+                ESP_LOGW(TAG, "nettest raw: select 2s 无事件，放弃 sent=%d got=%d", sent, got);
+                break;
+            }
+        }
+    }
+    char rb[64];
+    while (recv(fd, rb, sizeof(rb), 0) > 0) { got += 1; }
+    ESP_LOGW(TAG, "nettest raw 结束：sent=%d/%d got=%d stall_at=%d err=%d",
+             sent, total, got, stall_at, err);
+    s_nt_rc = (sent == total) ? 0 : -14;
+    close(fd);
+}
+
+static void nettest_task(void *arg)
+{
+    (void)arg;
+    const char *url = s_nt_url;
+    int total = s_nt_bytes, chunk = s_nt_chunk, tmo = s_nt_tmo;
+    s_nt_rc = -99; s_nt_sent = 0; s_nt_status = -1;
+    ESP_LOGW(TAG, "nettest 开始 url=%s n=%d chunk=%d tmo=%d", url, total, chunk, tmo);
+
+    if (strncmp(url, "tcp://", 6) == 0) {
+        nettest_raw(url);
+        ESP_LOGW(TAG, "nettest 结束 rc=%d sent=%d", s_nt_rc, s_nt_sent);
+        vTaskDelete(NULL);
+        return;
+    }
+
+    esp_http_client_config_t cfg = {
+        .url = url,
+        .method = HTTP_METHOD_POST,
+        .timeout_ms = tmo,
+        .buffer_size = 4096,
+        .crt_bundle_attach = esp_crt_bundle_attach,
+        .keep_alive_enable = false,
+    };
+    esp_http_client_handle_t c = esp_http_client_init(&cfg);
+    if (!c) {
+        s_nt_rc = -1;
+        ESP_LOGW(TAG, "nettest init 失败");
+        goto done;
+    }
+    esp_http_client_set_header(c, "Content-Type", "application/octet-stream");
+    esp_err_t oe = esp_http_client_open(c, total);
+    if (oe != ESP_OK) {
+        s_nt_rc = -2;
+        ESP_LOGW(TAG, "nettest open 失败 %d", (int)oe);
+        goto cleanup;
+    }
+    {
+        uint8_t *buf = malloc(chunk);
+        if (!buf) { s_nt_rc = -3; goto cleanup; }
+        memset(buf, 0x55, chunk);
+        int sent = 0;
+        while (sent < total) {
+            int step = (total - sent > chunk) ? chunk : (total - sent);
+            int w = esp_http_client_write(c, (const char *)buf, step);
+            if (w <= 0) { s_nt_rc = -4; break; }
+            sent += w;
+            s_nt_sent = sent;
+        }
+        free(buf);
+        if (sent != total) {
+            goto cleanup;
+        }
+    }
+    if (esp_http_client_fetch_headers(c) < 0) {
+        s_nt_rc = -5;
+        goto cleanup;
+    }
+    s_nt_status = esp_http_client_get_status_code(c);
+    {
+        char rb[64];
+        (void)esp_http_client_read(c, rb, sizeof(rb));
+    }
+    s_nt_rc = 0;
+cleanup:
+    esp_http_client_close(c);
+    esp_http_client_cleanup(c);
+done:
+    ESP_LOGW(TAG, "nettest 结束 rc=%d sent=%d status=%d", s_nt_rc, s_nt_sent, s_nt_status);
+    vTaskDelete(NULL);
+}
+
+static esp_err_t api_nettest_get(httpd_req_t *req)
+{
+    char qs[320] = {0};
+    char v[160] = {0};
+    if (httpd_req_get_url_query_str(req, qs, sizeof(qs)) == ESP_OK) {
+        if (httpd_query_key_value(qs, "r", v, sizeof(v)) == ESP_OK && v[0] == '1') {
+            static char buf[256];
+            int rssi = 0;
+            wifi_ap_record_t ap;
+            if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) rssi = ap.rssi;
+            snprintf(buf, sizeof(buf),
+                     "{\"rc\":%d,\"sent\":%d,\"status\":%d,\"heap\":%u,\"hblk\":%u,\"rssi\":%d}",
+                     s_nt_rc, s_nt_sent, s_nt_status,
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                     (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                     rssi);
+            httpd_resp_set_type(req, "application/json");
+            httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+            httpd_resp_sendstr(req, buf);
+            return ESP_OK;
+        }
+        if (httpd_query_key_value(qs, "u", v, sizeof(v)) == ESP_OK && v[0]) {
+            strncpy(s_nt_url, v, sizeof(s_nt_url) - 1);
+            s_nt_url[sizeof(s_nt_url) - 1] = 0;
+        }
+        if (httpd_query_key_value(qs, "n", v, sizeof(v)) == ESP_OK) s_nt_bytes = atoi(v);
+        if (httpd_query_key_value(qs, "c", v, sizeof(v)) == ESP_OK && atoi(v) > 0) s_nt_chunk = atoi(v);
+        if (httpd_query_key_value(qs, "t", v, sizeof(v)) == ESP_OK && atoi(v) > 0) s_nt_tmo = atoi(v);
+        if (httpd_query_key_value(qs, "d", v, sizeof(v)) == ESP_OK) s_nt_delay = atoi(v);
+    }
+    if (s_nt_rc == -99) {
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_sendstr(req, "{\"started\":0,\"busy\":1}");
+        return ESP_OK;
+    }
+    if (xTaskCreate(nettest_task, "nettest", 8192, NULL, 4, NULL) != pdPASS) {
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_sendstr(req, "{\"started\":0,\"oom\":1}");
+        return ESP_OK;
+    }
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_sendstr(req, "{\"started\":1}");
+    return ESP_OK;
+}
+
 static httpd_uri_t uri_index = {
     .uri = "/", .method = HTTP_GET, .handler = index_handler, .user_ctx = NULL,
 };
@@ -883,6 +1197,12 @@ static httpd_uri_t uri_api_chat = {
 };
 static httpd_uri_t uri_api_say = {
     .uri = "/api/say", .method = HTTP_GET, .handler = api_say_get, .user_ctx = NULL,
+};
+static httpd_uri_t uri_api_asrtest = {
+    .uri = "/api/asrtest", .method = HTTP_GET, .handler = api_asrtest_get, .user_ctx = NULL,
+};
+static httpd_uri_t uri_api_nettest = {
+    .uri = "/api/nettest", .method = HTTP_GET, .handler = api_nettest_get, .user_ctx = NULL,
 };
 static httpd_uri_t uri_api_audio = {
     .uri = "/api/audio", .method = HTTP_GET, .handler = api_audio_get, .user_ctx = NULL,
@@ -1070,7 +1390,7 @@ static void start_http(void)
         &uri_index, &uri_index_html, &uri_control, &uri_control_html,
         &uri_config, &uri_config_html, &uri_css, &uri_js,
         &uri_favicon, &uri_api_cfg, &uri_api_status, &uri_ws,
-    &uri_chat, &uri_chat_html, &uri_api_chat, &uri_api_say, &uri_api_audio, &uri_api_ai, &uri_api_net,
+    &uri_chat, &uri_chat_html, &uri_api_chat, &uri_api_say, &uri_api_asrtest, &uri_api_nettest, &uri_api_audio, &uri_api_ai, &uri_api_net,
     &uri_api_tlstest,
         &uri_frame, &uri_fallback,          /* 兜底必须放最后 */
     };
@@ -1164,6 +1484,19 @@ esp_err_t web_monitor_start(void)
     s_ws_lock = xSemaphoreCreateMutex();
     s_chat_lock = xSemaphoreCreateMutex();
     for (int i = 0; i < WS_MAX_CLIENTS; i++) s_ws_fd[i] = -1;
+
+    s_wsq = (char *)heap_caps_malloc((size_t)WSQ_SLOTS * WSQ_LEN, MALLOC_CAP_SPIRAM);
+    if (s_wsq == NULL) {
+        s_wsq = (char *)malloc((size_t)WSQ_SLOTS * WSQ_LEN);
+    }
+    s_wsq_lock = xSemaphoreCreateMutex();
+    s_wsq_sem  = xSemaphoreCreateCounting(WSQ_SLOTS, 0);
+    ESP_LOGI(TAG, "ws 发送队列: %s，%u 字节",
+             s_wsq ? "OK" : "分配失败（ws 推送不可用）",
+             (unsigned)(WSQ_SLOTS * WSQ_LEN));
+    if (s_wsq) {
+        xTaskCreatePinnedToCore(ws_tx_task, "ws_tx", 4096, NULL, 3, NULL, 0);
+    }
 
     ESP_ERROR_CHECK(mount_spiffs());
 
