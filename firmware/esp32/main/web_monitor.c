@@ -1291,6 +1291,7 @@ void web_monitor_push_ai(const char *user_text, const char *reply,
 {
     chat_add_ex(user_text, "", 1, 0);
     chat_add_ex(reply, cmd, ok, 1);
+    ESP_LOGI(TAG, "对话已记录：共 %d 条（who=%d）", s_chat_cnt, 1);
 
     char eu[CHAT_TEXT_MAX * 2];
     char er[CHAT_TEXT_MAX * 2];
