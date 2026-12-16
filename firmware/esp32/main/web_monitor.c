@@ -110,7 +110,7 @@ static SemaphoreHandle_t s_chat_lock;
  * 实测客户端断开时，httpd 会在自己的任务里打一行 W 日志 → 钩子里重入 httpd 的发送
  * 路径 → 整个 httpd（连带其他任务）卡死，串口再无任何输出。
  * 队列放 PSRAM（只存字符串）；发送时拷进任务的内部 RAM 栈里再发给 lwIP。 */
-#define WSQ_SLOTS       8
+#define WSQ_SLOTS       32
 #define WSQ_LEN         896
 static char           *s_wsq;            /* WSQ_SLOTS * WSQ_LEN，PSRAM */
 static volatile int    s_wsq_head, s_wsq_tail, s_wsq_cnt;
