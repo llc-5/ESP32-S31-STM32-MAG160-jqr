@@ -53,7 +53,7 @@ static const char *TAG = "VAI";
 /* ---- 唤醒词 ----
  * 支持多个：原本叫「小热」，用户后来把助手名字改成「老傻子」，两个都认。 */
 static const char *const WAKE_WORDS[] = { "小热", "老傻子", NULL };
-#define WAKE_WINDOW_US   (12LL * 1000 * 1000)      /* 唤醒后 12 秒内可下命令 */
+#define WAKE_WINDOW_US   (15LL * 1000 * 1000)      /* 唤醒后 15 秒内可下命令 */
 #define NVS_NS_LOCAL     "magcfg"
 #define KEY_ANNOUNCED    "anncd"
 
@@ -472,6 +472,7 @@ static void heap_dbg(const char *where)
 
 /* AI 对话（定义在 handle_utterance 之后，这里先声明） */
 static void ai_talk(const char *key, const char *host, const char *text);
+static void wake_reply_tts(const char *key, const char *host);
 
 static void handle_utterance(int samples, int64_t t_end)
 {
@@ -513,8 +514,11 @@ static void handle_utterance(int samples, int64_t t_end)
     }
     bool woke = (wk != NULL);
     if (woke) {
-        s_awake_until = t_end + WAKE_WINDOW_US;
-        ESP_LOGI(TAG, "唤醒词「%s」命中，12 秒内可下命令", wk);
+        /* 窗口从「ASR 回来、提示音响起」这一刻开始算 15 秒：
+         * 上传加了限速后一次 ASR 往返要 6~8 秒，以前按「说完的时刻 + 12 秒」算，
+         * 用户听到提示音时窗口只剩 4 秒左右，第二句还没说完就过期了。 */
+        s_awake_until = esp_timer_get_time() + WAKE_WINDOW_US;
+        ESP_LOGI(TAG, "唤醒词「%s」命中，%d 秒内可下命令", wk, (int)(WAKE_WINDOW_US / 1000000));
     }
     /* 用「说完那句话的时刻」和窗口比，而不是 ASR 返回后的现在：
      * ASR 一次往返要 1~4 秒，按现在算，用户刚说完问题窗口就可能已经过期。 */
@@ -526,9 +530,13 @@ static void handle_utterance(int samples, int64_t t_end)
         /* 只说了唤醒词（"小热"/"老傻子"）：开门，不浪费一次对话 */
         bool pure_wake = woke && strlen(norm) <= strlen(wk) + 3;
         if (pure_wake) {
-            ESP_LOGI(TAG, "已唤醒，等你说命令");
-            ba_play_tone(1200, 70, 6000);
+            ESP_LOGI(TAG, "已唤醒，语音回应「报告老大，要做什么」并等命令");
             web_monitor_push_voice(text, "wake", 1);
+            /* 用 TTS 念一句回应（播完内部已做 500ms 静默 + 丢回声） */
+            wake_reply_tts(key, host);
+            /* 窗口从回应播完这一刻开始算 15 秒，给用户留足开口时间 */
+            s_awake_until = esp_timer_get_time() + WAKE_WINDOW_US;
+            ESP_LOGI(TAG, "开始聆听命令（%d 秒窗口）", (int)(WAKE_WINDOW_US / 1000000));
         } else if (awake) {
             /* 唤醒窗口内、又不是固定命令 → 交给大模型自由对话 + 动作规划 */
             s_awake_until = 0;          /* 一次唤醒只用一句话，下一句要重新叫名字 */
@@ -545,6 +553,7 @@ static void handle_utterance(int samples, int64_t t_end)
         ESP_LOGW(TAG, "未唤醒，忽略命令「%s」（先说「小热」或「老傻子」）", text);
         web_monitor_push_voice(text, "未唤醒", 0);
         ba_play_tone(500, 120, 5000);
+        voice_mute_after_play();
         return;
     }
     s_awake_until = 0;                  /* 这句已经用掉了 */
@@ -561,6 +570,7 @@ static void handle_utterance(int samples, int64_t t_end)
                  text, esp_err_to_name(e), res);
         ba_play_tone(400, 180, 6000);
     }
+    voice_mute_after_play();
     web_monitor_push_voice(text, RULES[r].name, ok ? 1 : 0);
 }
 
@@ -695,6 +705,40 @@ static esp_err_t tts_play_cb(const int16_t *pcm, int samples)
         return err;
     }
     return ESP_OK;
+}
+
+/* 唤醒后的语音回应：不走大模型，直接用 TTS 念一句固定话术 */
+static void wake_reply_tts(const char *key, const char *host)
+{
+    tts_stat_t ts;
+    memset(&ts, 0, sizeof(ts));
+
+    s_playing = true;
+    s_play_t0 = esp_timer_get_time();
+    ba_set_volume(100);
+    if (s_play_lock) {
+        xSemaphoreTake(s_play_lock, portMAX_DELAY);
+    }
+    ba_keepalive_pause(true);
+    esp_err_t terr = tts_stream(key, host, NULL, "报告老大，要做什么？", tts_play_cb, &ts);
+    vTaskDelay(pdMS_TO_TICKS(120));
+    ba_keepalive_pause(false);
+    voice_mute_after_play();
+    s_playing = false;
+    if (s_play_lock) {
+        xSemaphoreGive(s_play_lock);
+    }
+    s_play_blocks = ts.samples / 1600 + 1;
+    s_play_ms = ts.elapsed_ms;
+    s_play_fail = (terr == ESP_OK) ? 0 : 1;
+    if (terr == ESP_OK) {
+        s_play_done++;
+        ESP_LOGI(TAG, "唤醒回应播完：%.2f 秒", (float)ts.samples / 16000.0f);
+    } else {
+        ESP_LOGW(TAG, "唤醒回应 TTS 失败（HTTP %d），退化为提示音", ts.http);
+        ba_play_tone(1200, 70, 6000);
+        voice_mute_after_play();
+    }
 }
 
 static void ai_talk(const char *key, const char *host, const char *text)
