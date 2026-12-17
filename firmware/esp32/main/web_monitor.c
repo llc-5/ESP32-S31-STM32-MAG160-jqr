@@ -31,6 +31,7 @@
 #include <time.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 
 #include "lwip/sockets.h"
 #include "lwip/netdb.h"
@@ -79,6 +80,9 @@ static const char *TAG = "WEB";
 #define KEY_APIKEY      "apikey"
 #define KEY_AIHOST      "aihost"
 #define KEY_STATICIP    "sip"        /* 静态 IP：空串 = 用 DHCP */
+#define KEY_NAME        "name"       /* 助手称呼（唤醒名 + AI 自我介绍），默认「老傻子」 */
+#define NAME_DEFAULT    "老傻子"
+#define KEY_USEAI       "useai"      /* 是否启用 AI 语音（1=开 0=关），网页可手动切换，存 NVS */
 
 /* ---- 配网热点 ---- */
 #define AP_SSID         "MAG160-Setup"
@@ -94,6 +98,8 @@ static const char *TAG = "WEB";
 #define PATH_CSS        "/spiffs/style.css"
 #define PATH_JS         "/spiffs/mag.js"
 #define PATH_CHAT       "/spiffs/chat.html"
+#define PATH_BOOTWAV    "/spiffs/boot.wav"
+#define PATH_BOOTWAV_TMP "/spiffs/boot.tmp"
 
 /* 默认 AI 端点（DeepSeek 语音识别），网页上可改 */
 #define AI_HOST_DEFAULT "api.deepseek.com"
@@ -143,6 +149,8 @@ static char s_pass[65];
 static char s_apikey[128];
 static char s_aihost[64];
 static char s_static_ip[16];       /* 空串 = DHCP；填了就是固定地址（如 192.168.1.200） */
+static char s_name[48];            /* 助手称呼，默认 NAME_DEFAULT */
+static bool s_use_ai = true;       /* 是否使用 AI 语音（网页开关，存 NVS） */
 static bool s_static_applied;      /* 本次上电是否已经切到静态 IP（避免反复切） */
 static bool s_sntp_started;        /* SNTP 只启动一次 */
 static bool s_has_config;
@@ -177,13 +185,24 @@ static bool cfg_load(void)
     sz = sizeof(s_static_ip);
     if (nvs_get_str(h, KEY_STATICIP, s_static_ip, &sz) != ESP_OK) s_static_ip[0] = 0;
 
+    sz = sizeof(s_name);
+    if (nvs_get_str(h, KEY_NAME, s_name, &sz) != ESP_OK || !s_name[0]) {
+        strncpy(s_name, NAME_DEFAULT, sizeof(s_name) - 1);
+        s_name[sizeof(s_name) - 1] = 0;
+    }
+
+    {
+        uint8_t ua = 1;
+        if (nvs_get_u8(h, KEY_USEAI, &ua) == ESP_OK) s_use_ai = (ua != 0);
+    }
+
     nvs_close(h);
     return ok;
 }
 
 static esp_err_t cfg_save(const char *ssid, const char *pass,
                           const char *apikey, const char *aihost,
-                          const char *staticip)
+                          const char *staticip, const char *name)
 {
     nvs_handle_t h;
     esp_err_t err = nvs_open(NVS_NS, NVS_READWRITE, &h);
@@ -198,6 +217,7 @@ static esp_err_t cfg_save(const char *ssid, const char *pass,
         if (staticip[0]) nvs_set_str(h, KEY_STATICIP, staticip);
         else             nvs_erase_key(h, KEY_STATICIP);
     }
+    if (name) nvs_set_str(h, KEY_NAME, name[0] ? name : NAME_DEFAULT);
     err = nvs_commit(h);
     nvs_close(h);
     return err;
@@ -503,6 +523,151 @@ static esp_err_t api_asrtest_get(httpd_req_t *req)
     return ESP_OK;
 }
 
+/* 音量：GET /api/volume?v=60 设置并保存；不传 v 或 ?r=1 只读当前值 */
+static esp_err_t api_volume_get(httpd_req_t *req)
+{
+    char q[24] = {0}, v[8] = {0};
+    int vol = voice_ai_volume_get();
+    if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK &&
+        httpd_query_key_value(q, "v", v, sizeof(v)) == ESP_OK) {
+        int nv = atoi(v);
+        vol = voice_ai_volume_set(nv);
+    }
+    char buf[48];
+    snprintf(buf, sizeof(buf), "{\"vol\":%d}", vol);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_sendstr(req, buf);
+    return ESP_OK;
+}
+
+/* ---- 开机提示音：网页直接上传音频，浏览器转成 16k 单声道 WAV 后 POST 过来 ----
+ * GET  /api/bootwav          查询当前是否已有自定义提示音 {exists,size}
+ * GET  /api/bootwav?reset=1  删掉自定义，回到内置「早上好」
+ * POST /api/bootwav          body = WAV（RIFF/WAVE），写入 /spiffs/boot.wav
+ * GET  /api/bootplay         立刻在喇叭里试听当前开机提示音 */
+static esp_err_t api_bootwav_get(httpd_req_t *req)
+{
+    char q[24] = {0}, v[8] = {0};
+    bool reset = false;
+    if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK &&
+        httpd_query_key_value(q, "reset", v, sizeof(v)) == ESP_OK && v[0] == '1') {
+        reset = true;
+    }
+    if (reset) {
+        remove(PATH_BOOTWAV);
+        ESP_LOGI(TAG, "已删除自定义开机提示音，恢复内置「早上好」");
+    }
+    struct stat st;
+    long sz = 0;
+    if (stat(PATH_BOOTWAV, &st) == 0) sz = (long)st.st_size;
+    char buf[64];
+    snprintf(buf, sizeof(buf), "{\"exists\":%d,\"size\":%ld}", sz > 0 ? 1 : 0, sz);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_sendstr(req, buf);
+    return ESP_OK;
+}
+
+static esp_err_t api_bootwav_post(httpd_req_t *req)
+{
+    char out[96];
+    int len = req->content_len;
+
+    char *buf = malloc(2048);
+    FILE *f = NULL;
+    bool ok = false;
+    int got = 0;
+
+    if (buf == NULL) {
+        snprintf(out, sizeof(out), "{\"ok\":0,\"err\":\"nomem\"}");
+        goto reply;
+    }
+    if (len < 44 || len > 960000) {
+        snprintf(out, sizeof(out), "{\"ok\":0,\"err\":\"size %d (need 44..960000 bytes)\"}", len);
+        goto reply;
+    }
+    f = fopen(PATH_BOOTWAV_TMP, "wb");
+    if (f == NULL) {
+        snprintf(out, sizeof(out), "{\"ok\":0,\"err\":\"open tmp failed (spiffs full?)\"}");
+        goto reply;
+    }
+    bool hdr_ok = false;
+    while (got < len) {
+        int want = (len - got > 2048) ? 2048 : (len - got);
+        int r = httpd_req_recv(req, buf, want);
+        if (r == HTTPD_SOCK_ERR_TIMEOUT) continue;
+        if (r <= 0) break;
+        if (got == 0 && r >= 12) {
+            hdr_ok = (memcmp(buf, "RIFF", 4) == 0 && memcmp(buf + 8, "WAVE", 4) == 0);
+        }
+        if (fwrite(buf, 1, (size_t)r, f) != (size_t)r) break;
+        got += r;
+    }
+    fclose(f);
+    f = NULL;
+
+    if (got != len || !hdr_ok) {
+        remove(PATH_BOOTWAV_TMP);
+        snprintf(out, sizeof(out), "{\"ok\":0,\"err\":\"%s\"}",
+                 hdr_ok ? "recv incomplete" : "not a WAV file");
+        goto reply;
+    }
+    remove(PATH_BOOTWAV);
+    if (rename(PATH_BOOTWAV_TMP, PATH_BOOTWAV) != 0) {
+        remove(PATH_BOOTWAV_TMP);
+        snprintf(out, sizeof(out), "{\"ok\":0,\"err\":\"rename failed\"}");
+        goto reply;
+    }
+    ok = true;
+    ESP_LOGI(TAG, "开机提示音已更新：%d 字节（/spiffs/boot.wav）", len);
+    snprintf(out, sizeof(out), "{\"ok\":1,\"size\":%d}", len);
+
+reply:
+    if (f) fclose(f);
+    if (buf) free(buf);
+    (void)ok;
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_sendstr(req, out);
+    return ESP_OK;
+}
+
+static esp_err_t api_bootplay_get(httpd_req_t *req)
+{
+    bool started = voice_ai_play_boot();
+    char buf[48];
+    snprintf(buf, sizeof(buf), "{\"ok\":%d}", started ? 1 : 0);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_sendstr(req, buf);
+    return ESP_OK;
+}
+
+/* AI 开关：GET /api/useai?on=1/0 设置并保存；不带参数只读当前值 */
+static esp_err_t api_useai_get(httpd_req_t *req)
+{
+    char q[24] = {0}, v[8] = {0};
+    if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK &&
+        httpd_query_key_value(q, "on", v, sizeof(v)) == ESP_OK && v[0]) {
+        bool on = (v[0] == '1');
+        s_use_ai = on;
+        nvs_handle_t h;
+        if (nvs_open(NVS_NS, NVS_READWRITE, &h) == ESP_OK) {
+            nvs_set_u8(h, KEY_USEAI, on ? 1 : 0);
+            nvs_commit(h);
+            nvs_close(h);
+        }
+        ESP_LOGI(TAG, "AI 语音已手动%s（存 NVS）", on ? "开启" : "关闭");
+    }
+    char buf[32];
+    snprintf(buf, sizeof(buf), "{\"on\":%d}", s_use_ai ? 1 : 0);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_sendstr(req, buf);
+    return ESP_OK;
+}
+
 /* 音频通路诊断：pa=1 才说明功放使能脚真的拉高了。
  * 带 ?lv=0/1 时先设置该电平，用来判断高有效还是低有效。 */
 static esp_err_t api_audio_get(httpd_req_t *req)
@@ -527,7 +692,7 @@ static esp_err_t api_audio_get(httpd_req_t *req)
     int e31 = ba_codec_reg(0x31, &r31);   /* bit5=DAC 静音 */
     int e32 = ba_codec_reg(0x32, &r32);   /* DAC 数字音量 */
     int e01 = ba_codec_reg(0x01, &r01);   /* 时钟管理：非零才说明 codec 真的在跑 */
-    int sv  = ba_set_volume(100);
+    int sv  = voice_ai_volume_get();      /* 只读当前设定，不再强制写 100 */
     snprintf(buf, sizeof(buf),
              "{\"ready\":%d,\"pa\":%d,\"want\":%d,\"set_ok\":%d,\"pa_pin\":%d,"
              "\"reg31\":%u,\"err31\":%d,\"mute\":%d,\"vol32\":%u,\"err32\":%d,"
@@ -558,7 +723,7 @@ static esp_err_t favicon_handler(httpd_req_t *req)
 /* 实时状态：配网页保存后靠它拿到设备新 IP */
 static esp_err_t api_status_get(httpd_req_t *req)
 {
-    char buf[560];
+    char buf[640];
     /* th/fage：热成像是否在成像。th=1 表示最近 3 秒内收到过新帧；fage=距最近一帧的秒数（-1=从没收到） */
     int fage = -1;
     int th = 0;
@@ -570,7 +735,7 @@ static esp_err_t api_status_get(httpd_req_t *req)
              "{\"sta\":%d,\"ip\":\"%s\",\"ssid\":\"%s\",\"wifi\":%d,"
              "\"key\":%d,\"ai\":%d,\"host\":\"%s\",\"relay\":%d,\"motor\":%d,"
              "\"fps\":%.1f,\"tmax\":%d,\"tmin\":%d,\"fpa\":%lu,"
-             "\"w\":%d,\"h\":%d,\"dir\":%d,\"frames\":%lu,\"th\":%d,\"fage\":%d,\"sip\":\"%s\"}",
+             "\"w\":%d,\"h\":%d,\"dir\":%d,\"frames\":%lu,\"th\":%d,\"fage\":%d,\"sip\":\"%s\",\"vol\":%d,\"name\":\"%s\",\"useai\":%d}",
              s_sta_connected ? 1 : 0, s_ip_str,
              s_has_config ? s_ssid : "",
              s_sta_connected ? 1 : 0, s_apikey[0] ? 1 : 0,
@@ -578,7 +743,8 @@ static esp_err_t api_status_get(httpd_req_t *req)
              s_aihost, s_relay_on ? 1 : 0, s_motor,
              s_last_fps, (int)s_last_tmax, (int)s_last_tmin,
              (unsigned long)s_last_fpa, s_last_w, s_last_h, s_last_dir,
-             (unsigned long)s_frames, th, fage, s_static_ip);
+             (unsigned long)s_frames, th, fage, s_static_ip, voice_ai_volume_get(), s_name,
+             s_use_ai ? 1 : 0);
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     httpd_resp_sendstr(req, buf);
@@ -629,16 +795,23 @@ static esp_err_t api_config_post(httpd_req_t *req)
     body[got] = 0;
 
     char ssid[64] = {0}, pass[80] = {0}, key[160] = {0}, host[80] = {0}, sip[24] = {0};
+    char name[48] = {0};
     bool has_sip = false;
     json_get_str(body, "ssid", ssid, sizeof(ssid));        /* 可留空：只改 Key */
     json_get_str(body, "password", pass, sizeof(pass));
     json_get_str(body, "api_key", key, sizeof(key));
     json_get_str(body, "ai_host", host, sizeof(host));
     has_sip = json_get_str(body, "static_ip", sip, sizeof(sip));   /* 空串 = 回到 DHCP */
+    bool has_name = json_get_str(body, "name", name, sizeof(name));
 
     if (strlen(ssid) > 32 || strlen(pass) > 64 ||
         strlen(key) > 127 || strlen(host) > 63 || strlen(sip) > 15) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "too long");
+        return ESP_FAIL;
+    }
+    /* 称呼：1~40 字节（中文约 13 个字），空串 = 恢复默认「老傻子」 */
+    if (has_name && strlen(name) > 40) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "name too long");
         return ESP_FAIL;
     }
     if (sip[0]) {
@@ -664,7 +837,7 @@ static esp_err_t api_config_post(httpd_req_t *req)
                 return ESP_FAIL;
             }        }
     }
-    if (!ssid[0] && !key[0] && !host[0] && !has_sip) {
+    if (!ssid[0] && !key[0] && !host[0] && !key[0] && !has_sip && !has_name) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "nothing to save");
         return ESP_FAIL;
     }
@@ -675,7 +848,8 @@ static esp_err_t api_config_post(httpd_req_t *req)
     esp_err_t err = cfg_save(ssid[0] ? ssid : NULL,
                              ssid[0] ? pass : NULL,
                              key, host[0] ? host : NULL,
-                             has_sip ? sip : NULL);
+                             has_sip ? sip : NULL,
+                             has_name ? name : NULL);
     if (err != ESP_OK) {
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "nvs save failed");
         return ESP_FAIL;
@@ -701,15 +875,19 @@ static esp_err_t api_config_post(httpd_req_t *req)
         strncpy(s_static_ip, sip, sizeof(s_static_ip) - 1);
         s_static_ip[sizeof(s_static_ip) - 1] = 0;
     }
+    if (has_name) {
+        strncpy(s_name, name[0] ? name : NAME_DEFAULT, sizeof(s_name) - 1);
+        s_name[sizeof(s_name) - 1] = 0;
+    }
 
     /* 改了 WiFi 名或 IP 方式：先回响应，再交给后台任务切网络（否则这条连接会被切断） */
     bool need_switch = (ssid[0] != 0) || has_sip;
 
     httpd_resp_set_type(req, "text/plain; charset=utf-8");
     httpd_resp_sendstr(req, "saved");
-    ESP_LOGI(TAG, "配置已保存: ssid=%s key=%s host=%s sip=%s",
+    ESP_LOGI(TAG, "配置已保存: ssid=%s key=%s host=%s sip=%s name=%s",
              ssid[0] ? ssid : "(未改)", key[0] ? "已设置" : "(未改)", s_aihost,
-             s_static_ip[0] ? s_static_ip : "(DHCP)");
+             s_static_ip[0] ? s_static_ip : "(DHCP)", s_name);
 
     if (need_switch) {
         xTaskCreate(wifi_switch_task, "wifi_switch", 3072, NULL, 4, NULL);
@@ -821,6 +999,11 @@ static esp_err_t api_ai_get(httpd_req_t *req)
 
     if (q[0] == 0) {
         snprintf(q, sizeof(q), "你好，用一句话介绍一下你自己");
+    }
+    if (!web_monitor_use_ai()) {
+        httpd_resp_set_type(req, "application/json; charset=utf-8");
+        httpd_resp_sendstr(req, "{\"ok\":0,\"err\":\"AI 已手动关闭\"}");
+        return ESP_OK;
     }
     if (!web_monitor_wifi_connected() || !web_monitor_ai_configured()) {
         httpd_resp_set_type(req, "application/json");
@@ -1228,6 +1411,21 @@ static httpd_uri_t uri_api_cfg = {
 static httpd_uri_t uri_api_status = {
     .uri = "/api/status", .method = HTTP_GET, .handler = api_status_get, .user_ctx = NULL,
 };
+static httpd_uri_t uri_api_volume = {
+    .uri = "/api/volume", .method = HTTP_GET, .handler = api_volume_get, .user_ctx = NULL,
+};
+static httpd_uri_t uri_api_bootwav_get = {
+    .uri = "/api/bootwav", .method = HTTP_GET, .handler = api_bootwav_get, .user_ctx = NULL,
+};
+static httpd_uri_t uri_api_bootwav_post = {
+    .uri = "/api/bootwav", .method = HTTP_POST, .handler = api_bootwav_post, .user_ctx = NULL,
+};
+static httpd_uri_t uri_api_bootplay = {
+    .uri = "/api/bootplay", .method = HTTP_GET, .handler = api_bootplay_get, .user_ctx = NULL,
+};
+static httpd_uri_t uri_api_useai = {
+    .uri = "/api/useai", .method = HTTP_GET, .handler = api_useai_get, .user_ctx = NULL,
+};
 static httpd_uri_t uri_ws = {
     .uri = WS_URI, .method = HTTP_GET, .handler = ws_handler, .user_ctx = NULL,
     .is_websocket = true, .handle_ws_control_frames = true,
@@ -1358,7 +1556,7 @@ static void start_http(void)
     cfg.stack_size = 6144;
     cfg.lru_purge_enable = true;
     cfg.max_open_sockets = 7;      /* 多页面 + 状态轮询，别把连接数卡死 */
-    cfg.max_uri_handlers  = 24;    /* 默认 8；本工程注册 17 条，超了会静默失败，兜底路由最先被丢 */
+    cfg.max_uri_handlers  = 32;    /* 默认 8；注册满了会静默失败，兜底路由最先被丢，宁大勿小 */
     cfg.recv_wait_timeout = 8;
     cfg.send_wait_timeout = 8;
 
@@ -1374,7 +1572,9 @@ static void start_http(void)
         &uri_config, &uri_config_html, &uri_css, &uri_js,
         &uri_favicon, &uri_api_cfg, &uri_api_status, &uri_ws,
     &uri_chat, &uri_chat_html, &uri_api_chat, &uri_api_say, &uri_api_asrtest, &uri_api_nettest, &uri_api_audio, &uri_api_ai, &uri_api_net,
-    &uri_api_tlstest,
+    &uri_api_tlstest, &uri_api_volume,
+        &uri_api_bootwav_get, &uri_api_bootwav_post, &uri_api_bootplay,
+        &uri_api_useai,
         &uri_fallback,          /* 兜底必须放最后 */
     };
     for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); i++) {
@@ -1574,6 +1774,18 @@ const char *web_monitor_api_key(void)
 const char *web_monitor_ai_host(void)
 {
     return s_aihost[0] ? s_aihost : AI_HOST_DEFAULT;
+}
+
+/* AI 开关（网页 /api/useai，默认开） */
+bool web_monitor_use_ai(void)
+{
+    return s_use_ai;
+}
+
+/* 助手称呼（默认「老傻子」）：网页可改，存 NVS；语音唤醒和 LLM 自我介绍都用它 */
+const char *web_monitor_assistant_name(void)
+{
+    return s_name[0] ? s_name : NAME_DEFAULT;
 }
 
 /* 简易转义：只处理 " 与 \ ，中文 UTF-8 直接透传 */

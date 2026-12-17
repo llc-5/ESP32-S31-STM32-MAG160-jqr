@@ -73,6 +73,68 @@
         Key 只保存在设备 NVS 里，不进代码、不进 Git。保存后无需重启，语音任务自己会捡起来。
       </p>
     </div>
+  <!-- 音量 -->
+    <div class="card">
+      <h2>三、音量</h2>
+      <div class="kv"><span>当前音量</span><b id="cfgVol">--</b></div>
+      <input id="vol" type="range" min="0" max="100" step="5" value="100"
+             style="width:100%;margin:12px 0 4px">
+      <p class="small muted" style="margin:6px 0 0">
+        松手即生效并保存到设备（重启保持）。实测 <b>40~100</b> 之间变化明显，低于 40 基本听不见。
+        也可以直接对设备说「音量调到 60」「大声点」「小点声」「音量最大」。
+      </p>
+      <div class="row" style="margin-top:10px">
+        <button id="btnVolSay" class="ghost">试听「配置完成咯」</button>
+        <span id="volMsg" class="small"></span>
+      </div>
+    </div>
+  </div>
+
+  <!-- 称呼 -->
+  <div class="card">
+    <h2>四、助手称呼（唤醒名）</h2>
+    <div class="kv"><span>当前称呼</span><b id="cfgName">--</b></div>
+    <label class="small muted" style="display:block;margin:14px 0 4px">设备叫什么名字（1~13 个字，留空恢复默认「老傻子」）</label>
+    <input id="name" style="width:100%" placeholder="默认：老傻子" autocomplete="off">
+    <div class="row" style="margin-top:10px">
+      <button id="btnName" class="ghost">保存称呼</button>
+      <span id="nameMsg" class="small"></span>
+    </div>
+    <p class="small muted" style="margin:10px 0 0">
+      改名后：对着设备叫这个名字就能唤醒它，AI 也会用这个名字自我介绍；「小热」仍然可以用。
+    </p>
+  </div>
+
+  <!-- 开机提示音 -->
+  <div class="card">
+    <h2>五、开机提示音</h2>
+    <div class="kv"><span>当前提示音</span><b id="bootState">--</b></div>
+    <label class="small muted" style="display:block;margin:14px 0 4px">从电脑选择音频（mp3 / wav / m4a 都行，≤30 秒）</label>
+    <input id="bootFile" type="file" accept="audio/*" style="width:100%">
+    <p class="small muted" style="margin:6px 0 0">
+      浏览器会自动转成设备能播的 16kHz 单声道 WAV 再上传（最长 30 秒，约 1MB），存到设备里，重启后仍然生效。
+    </p>
+    <div class="row" style="margin-top:10px">
+      <button id="btnBootUp" class="ghost">上传并设为开机提示音</button>
+      <button id="btnBootPlay" class="ghost">试听</button>
+      <button id="btnBootReset" class="ghost">恢复内置「早上好」</button>
+      <span id="bootMsg" class="small"></span>
+    </div>
+  </div>
+
+  <!-- AI 开关 -->
+  <div class="card">
+    <h2>六、是否使用 AI 语音</h2>
+    <div class="kv"><span>当前状态</span><b id="cfgUseAi">--</b></div>
+    <label style="display:flex;align-items:center;gap:10px;margin:12px 0 0;cursor:pointer">
+      <input id="useAi" type="checkbox" style="width:auto">
+      <span>启用 AI 语音（唤醒、语音识别、AI 对话、语音播报）</span>
+    </label>
+    <p class="small muted" style="margin:8px 0 0">
+      关闭后设备暂停所有在线 AI 功能（不再调用云端接口），开机提示音、热成像、网页控制继电器/电机、音量设置照常工作；
+      重新勾选立即恢复，设置存设备重启保持。
+    </p>
+    <div class="row" style="margin-top:8px"><span id="aiMsg" class="small"></span></div>
   </div>
 
   <div class="card">
@@ -108,6 +170,18 @@ async function refresh() {
     el('cfgKey').innerHTML = o.key ? '<span class="tag g">已设置</span>' : '<span class="tag r">未设置</span>';
     el('cfgAi').innerHTML = o.ai ? '<span class="tag g">可用</span>'
       : (o.wifi ? '<span class="tag r">不可用：缺密钥</span>' : '<span class="tag r">不可用：未联网</span>');
+    if (typeof o.vol === 'number' && document.activeElement !== el('vol')) {
+      el('vol').value = o.vol;
+      el('cfgVol').textContent = o.vol + '%';
+    }
+    if (typeof o.name === 'string') {
+      el('cfgName').textContent = o.name || '老傻子';
+      if (document.activeElement !== el('name')) el('name').value = o.name || '';
+    }
+    if (typeof o.useai === 'number') {
+      el('useAi').checked = !!o.useai;
+      el('cfgUseAi').innerHTML = o.useai ? '<span class="tag g">已启用 AI 语音</span>' : '<span class="tag r">已关闭 AI 语音</span>';
+    }
     if (!el('host').value) el('host').value = o.host || 'api.deepseek.com';
     return o;
   } catch (e) {
@@ -117,6 +191,141 @@ async function refresh() {
 }
 
 el('btnRefresh').onclick = refresh;
+el('vol').addEventListener('input', () => { el('cfgVol').textContent = el('vol').value + '%'; });
+el('vol').addEventListener('change', async () => {
+  const v = el('vol').value;
+  try {
+    const o = await (await fetch('/api/volume?v=' + encodeURIComponent(v), { cache: 'no-store' })).json();
+    el('cfgVol').textContent = o.vol + '%';
+    el('volMsg').innerHTML = '<span class="tag g">音量已设为 ' + o.vol + '%</span>';
+  } catch (e) {
+    el('volMsg').innerHTML = '<span class="tag r">设置失败</span>';
+  }
+});
+el('btnVolSay').onclick = async () => {
+  try {
+    await fetch('/api/say', { cache: 'no-store' });
+    el('volMsg').innerHTML = '<span class="tag g">已发送</span> 试听一下新音量';
+  } catch (e) {
+    el('volMsg').innerHTML = '<span class="tag r">发送失败</span>';
+  }
+};
+el('useAi').onchange = async () => {
+  const on = el('useAi').checked ? 1 : 0;
+  try {
+    const o = await (await fetch('/api/useai?on=' + on, { cache: 'no-store' })).json();
+    el('cfgUseAi').innerHTML = o.on ? '<span class="tag g">已启用 AI 语音</span>' : '<span class="tag r">已关闭 AI 语音</span>';
+    el('aiMsg').innerHTML = o.on ? '<span class="tag g">已开启</span>' : '<span class="tag y">已关闭</span> 设备已暂停在线 AI 语音';
+  } catch (e) {
+    el('aiMsg').innerHTML = '<span class="tag r">设置失败</span>';
+  }
+};
+el('btnName').onclick = async () => {
+  const name = el('name').value.trim();
+  el('btnName').disabled = true;
+  try {
+    const r = await fetch('/api/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name })
+    });
+    if (!r.ok) { el('nameMsg').innerHTML = '<span class="tag r">保存失败</span>'; }
+    else {
+      el('nameMsg').innerHTML = '<span class="tag g">已保存</span> 现在叫「' + (name || '老傻子') + '」就能唤醒我';
+      await refresh();
+    }
+  } catch (e) { el('nameMsg').innerHTML = '<span class="tag r">请求失败</span>'; }
+  el('btnName').disabled = false;
+};
+
+/* ---- 开机提示音：浏览器里把任意音频转成 16k 单声道 16bit WAV ---- */
+function bufToWav16k(mono, sr) {
+  const len = mono.length;
+  const ab = new ArrayBuffer(44 + len * 2);
+  const dv = new DataView(ab);
+  const ws = (off, s) => { for (let i = 0; i < s.length; i++) dv.setUint8(off + i, s.charCodeAt(i)); };
+  ws(0, 'RIFF'); dv.setUint32(4, 36 + len * 2, true); ws(8, 'WAVE');
+  ws(12, 'fmt '); dv.setUint32(16, 16, true); dv.setUint16(20, 1, true); dv.setUint16(22, 1, true);
+  dv.setUint32(24, sr, true); dv.setUint32(28, sr * 2, true); dv.setUint16(32, 2, true); dv.setUint16(34, 16, true);
+  ws(36, 'data'); dv.setUint32(40, len * 2, true);
+  let peak = 0;
+  for (let i = 0; i < len; i++) { const a = Math.abs(mono[i]); if (a > peak) peak = a; }
+  const gain = peak > 0.001 ? Math.min(4, 0.8 / peak) : 1;
+  for (let i = 0; i < len; i++) {
+    let v = Math.round(mono[i] * gain * 32767);
+    if (v > 32767) v = 32767; if (v < -32768) v = -32768;
+    dv.setInt16(44 + i * 2, v, true);
+  }
+  return ab;
+}
+
+async function fileToWav16k(file) {
+  const ab = await file.arrayBuffer();
+  const ac = new (window.AudioContext || window.webkitAudioContext)();
+  const audio = await ac.decodeAudioData(ab);
+  ac.close && ac.close();
+  const dur = audio.duration;
+  if (!(dur > 0.2)) throw new Error('音频太短');
+  if (dur > 30) throw new Error('音频 ' + dur.toFixed(1) + ' 秒，超过 30 秒限制，请剪短');
+  const SR = 16000;
+  const off = new OfflineAudioContext(1, Math.ceil(dur * SR), SR);
+  const src = off.createBufferSource();
+  src.buffer = audio;
+  src.connect(off.destination);
+  src.start(0);
+  const rendered = await off.startRendering();
+  return bufToWav16k(rendered.getChannelData(0), SR);
+}
+
+async function refreshBoot() {
+  try {
+    const o = await (await fetch('/api/bootwav', { cache: 'no-store' })).json();
+    el('bootState').innerHTML = o.exists
+      ? '<span class="tag g">自定义录音（' + (o.size / 1024).toFixed(0) + ' KB）</span>'
+      : '<span class="tag y">内置「早上好」</span>';
+  } catch (e) {
+    el('bootState').innerHTML = '<span class="tag r">读取失败</span>';
+  }
+}
+
+el('btnBootUp').onclick = async () => {
+  const f = el('bootFile').files[0];
+  if (!f) { el('bootMsg').innerHTML = '<span class="tag r">先选择一个音频文件</span>'; return; }
+  el('btnBootUp').disabled = true;
+  el('bootMsg').innerHTML = '<span class="tag y">正在转换音频…</span>';
+  try {
+    const wav = await fileToWav16k(f);
+    el('bootMsg').innerHTML = '<span class="tag y">转换完成（' + (wav.byteLength / 1024).toFixed(0) +
+      ' KB），正在上传…</span>';
+    const r = await fetch('/api/bootwav', {
+      method: 'POST', headers: { 'Content-Type': 'audio/wav' }, body: wav
+    });
+    const o = await r.json();
+    if (o.ok) {
+      el('bootMsg').innerHTML = '<span class="tag g">已保存</span> 重启后开机就播这段，点【试听】可直接听';
+      await refreshBoot();
+    } else {
+      el('bootMsg').innerHTML = '<span class="tag r">上传失败：' + (o.err || r.status) + '</span>';
+    }
+  } catch (e) {
+    el('bootMsg').innerHTML = '<span class="tag r">处理失败：' + e.message + '</span>';
+  }
+  el('btnBootUp').disabled = false;
+};
+el('btnBootPlay').onclick = async () => {
+  try {
+    await fetch('/api/bootplay', { cache: 'no-store' });
+    el('bootMsg').innerHTML = '<span class="tag g">已发送</span> 设备喇叭正在试听';
+  } catch (e) { el('bootMsg').innerHTML = '<span class="tag r">发送失败</span>'; }
+};
+el('btnBootReset').onclick = async () => {
+  try {
+    await fetch('/api/bootwav?reset=1', { cache: 'no-store' });
+    el('bootMsg').innerHTML = '<span class="tag g">已恢复</span> 开机改播内置「早上好」';
+    await refreshBoot();
+  } catch (e) { el('bootMsg').innerHTML = '<span class="tag r">请求失败</span>'; }
+};
+
 el('btnSay').onclick = async () => {
   /* 只置个标志，设备在语音任务里播，不会卡住这里 */
   try {
@@ -193,6 +402,7 @@ async function waitIp(ssid) {
 }
 
 refresh();
+refreshBoot();
 setInterval(() => { if (document.visibilityState === 'visible') refresh(); }, 5000);
 </script>
 </body>

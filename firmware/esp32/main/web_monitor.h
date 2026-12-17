@@ -40,6 +40,12 @@ bool         web_monitor_ai_configured(void);    /* AI Key 是否已填 */
 const char  *web_monitor_api_key(void);          /* 空串表示没配 */
 const char  *web_monitor_ai_host(void);          /* 默认 api.deepseek.com */
 
+/* 助手称呼（网页可改，存 NVS，默认「老傻子」）：唤醒词 + LLM 自我介绍都用它 */
+const char  *web_monitor_assistant_name(void);
+
+/* 是否使用 AI 语音（网页开关，存 NVS，默认开）：关掉后在线语音（唤醒/识别/对话）整体暂停 */
+bool         web_monitor_use_ai(void);
+
 /* 语音结果广播：text=识别文本，cmd=命中的命令名（未命中传 NULL），ok=是否已执行 */
 void web_monitor_push_voice(const char *text, const char *cmd, int ok);
 

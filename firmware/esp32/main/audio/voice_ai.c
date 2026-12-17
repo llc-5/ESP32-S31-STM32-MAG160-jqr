@@ -40,19 +40,21 @@ static const char *TAG = "VAI";
 #define VA_CHUNK         320                       /* 20ms */
 #define VA_MAX_SEC       8
 #define VA_MAX_SAMPLES   (VA_SR * VA_MAX_SEC)
-#define PRE_CHUNKS       15                        /* 预录 300ms */
+#define PRE_CHUNKS       25                        /* 预录 500ms（原来 300ms，避免句首第一个字被切掉） */
 #define VA_BOUNDARY      "----MAG160BOUNDARY"
 
-/* ---- VAD 门限（实测安静 RMS 20~50，说话 300~2500） ---- */
-#define VAD_START_RMS    420
-#define VAD_END_RMS      180
-#define VAD_START_CHUNKS 3                         /* 60ms 才算开口，滤掉咔哒声/电流声 */
-#define VAD_END_CHUNKS   12                        /* 240ms 静音算说完 */
-#define VAD_MIN_MS       400
+/* ---- VAD 门限（实测安静 RMS 20~50，说话 300~2500） ----
+ * 门限调低 + 预录加长：离得远/声音小的时候也能触发，不再漏句。 */
+#define VAD_START_RMS    260
+#define VAD_END_RMS      120
+#define VAD_START_CHUNKS 2                         /* 40ms 才算开口，滤掉咔哒声/电流声 */
+#define VAD_END_CHUNKS   10                        /* 200ms 静音算说完 */
+#define VAD_MIN_MS       200                       /* 短命令（如「停」）也能过 */
 
 /* ---- 唤醒词 ----
- * 支持多个：原本叫「小热」，用户后来把助手名字改成「老傻子」，两个都认。 */
-static const char *const WAKE_WORDS[] = { "小热", "老傻子", NULL };
+ * 支持多个：原本叫「小热」，用户后来把助手名字改成「老傻子」，两个都认；
+ * 再带上 ASR 常见的同音误听写法（老沙子 / 老傻）。 */
+static const char *const WAKE_WORDS[] = { "老傻子", "老沙子", "老傻", "小热", NULL };
 #define SESSION_IDLE_US  (30LL * 1000 * 1000)      /* 连续对话：每轮交互结束后 30 秒内可直接接着说，静默超时才退出会话 */
 #define NVS_NS_LOCAL     "magcfg"
 #define KEY_ANNOUNCED    "anncd"
@@ -78,6 +80,36 @@ static int64_t s_play_t0;                          /* 播报开始的时刻，�
  * 两个任务一起写 I2S 会把数据打乱、表现为"播报中途断掉"。用一把锁串行化。 */
 static SemaphoreHandle_t s_play_lock;
 static char s_last_text[160];
+
+/* ---- 音量（0~100，网页滑块 / 语音指令都能改，存 NVS 重启保持） ---- */
+#define KEY_VOLUME "vol"
+static int s_vol = 100;
+
+static void volume_load(void)
+{
+    nvs_handle_t h;
+    uint8_t v = 0;
+    if (nvs_open(NVS_NS_LOCAL, NVS_READONLY, &h) == ESP_OK) {
+        if (nvs_get_u8(h, KEY_VOLUME, &v) == ESP_OK && v <= 100) s_vol = v;
+        nvs_close(h);
+    }
+}
+int voice_ai_volume_get(void) { return s_vol; }
+int voice_ai_volume_set(int vol)
+{
+    if (vol < 0) vol = 0;
+    if (vol > 100) vol = 100;
+    s_vol = vol;
+    ba_set_volume(s_vol);
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS_LOCAL, NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_u8(h, KEY_VOLUME, (uint8_t)vol);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+    ESP_LOGI(TAG, "音量设为 %d%%（已存 NVS）", s_vol);
+    return s_vol;
+}
 
 static uint8_t *s_wav;          /* 44 字节头 + PCM */
 static int16_t *s_pcm;          /* = s_wav + 44 */
@@ -195,6 +227,95 @@ static int match_rule(const char *text)
         }
     }
     return -1;
+}
+
+/* ---- 本地音量语音指令（在 ESP32 上直接执行，不经过 STM32） ----
+ * 支持：「音量调到 50 / 音量 50 / 音量调到五十」、中文数字（五十、八十、一百、三十五）、
+ * 「大声点 / 大点声 / 小点声 / 小声点 / 调大音量 / 调小音量」（每次 ±20）、
+ * 「音量最大 / 最大声」（100）、「音量最小」（0）。 */
+static int cn_num_val(unsigned cp)
+{
+    switch (cp) {
+    case 0x96F6: return 0;  /* 零 */
+    case 0x4E00: return 1;  /* 一 */
+    case 0x4E8C: case 0x4E24: return 2;  /* 二 两 */
+    case 0x4E09: return 3;  /* 三 */
+    case 0x56DB: return 4;  /* 四 */
+    case 0x4E94: return 5;  /* 五 */
+    case 0x516D: return 6;  /* 六 */
+    case 0x4E03: return 7;  /* 七 */
+    case 0x516B: return 8;  /* 八 */
+    case 0x4E5D: return 9;  /* 九 */
+    default: return -1;
+    }
+}
+
+/* 从去标点文本里找音量数值（阿拉伯数字或中文数字，返回 -1 = 没找到） */
+static int find_volume_number(const char *norm)
+{
+    for (size_t i = 0; norm[i]; ) {
+        unsigned char c = (unsigned char)norm[i];
+        if (c >= '0' && c <= '9') {
+            char *end = NULL;
+            long v = strtol(norm + i, &end, 10);
+            if (v >= 0 && v <= 100) return (int)v;
+            i = (size_t)(end - norm);
+            continue;
+        }
+        if (c >= 0xE0) {
+            unsigned cp = 0;
+            if (((c & 0xF0) == 0xE0) && norm[i + 1] && norm[i + 2]) {
+                cp = ((unsigned)(c & 0x0F) << 12) |
+                     (((unsigned char)norm[i + 1] & 0x3F) << 6) |
+                     ((unsigned char)norm[i + 2] & 0x3F);
+            }
+            int d = cn_num_val(cp);
+            if (d >= 0 || cp == 0x5341 /* 十 */ || cp == 0x767E /* 百 */) {
+                int val = 0, cur = 0;
+                while (norm[i]) {
+                    unsigned char c2 = (unsigned char)norm[i];
+                    if (c2 < 0xE0) break;
+                    unsigned cp2 = ((unsigned)(c2 & 0x0F) << 12) |
+                                   (((unsigned char)norm[i + 1] & 0x3F) << 6) |
+                                   ((unsigned char)norm[i + 2] & 0x3F);
+                    int d2 = cn_num_val(cp2);
+                    if (d2 >= 0) { cur = d2; i += 3; }
+                    else if (cp2 == 0x5341) { if (cur == 0) cur = 1; val += cur * 10; cur = 0; i += 3; }
+                    else if (cp2 == 0x767E) { if (cur == 0) cur = 1; val += cur * 100; cur = 0; i += 3; }
+                    else break;
+                }
+                val += cur;
+                if (val >= 0 && val <= 100) return val;
+            } else {
+                i += (norm[i + 1] && norm[i + 2]) ? 3 : 1;
+            }
+        } else {
+            i++;
+        }
+    }
+    return -1;
+}
+
+static bool local_volume_cmd(const char *text, char *desc, size_t dcap)
+{
+    char norm[200];
+    normalize(text, norm, sizeof(norm));
+    if (!strstr(norm, "音量") && !strstr(norm, "声音") && !strstr(norm, "大声") &&
+        !strstr(norm, "小声") && !strstr(norm, "大点声") && !strstr(norm, "小点声")) {
+        return false;
+    }
+    int v = -1;
+    if (strstr(norm, "最大")) v = 100;
+    else if (strstr(norm, "最小")) v = 0;
+    else if (strstr(norm, "大声") || strstr(norm, "大点声") || strstr(norm, "调大") ||
+             strstr(norm, "加大") || strstr(norm, "大一点") || strstr(norm, "大点")) v = s_vol + 20;
+    else if (strstr(norm, "小声") || strstr(norm, "小点声") || strstr(norm, "调小") ||
+             strstr(norm, "减小") || strstr(norm, "小一点") || strstr(norm, "小点")) v = s_vol - 20;
+    else v = find_volume_number(norm);
+    if (v < 0) return false;
+    v = voice_ai_volume_set(v);
+    if (desc && dcap) snprintf(desc, dcap, "音量 %d%%", v);
+    return true;
 }
 
 /* 播一段单声道 PCM（16kHz int16）。
@@ -337,6 +458,7 @@ static void announce_once(void)
 static void prompt_task(void *arg)
 {
     vTaskDelay(pdMS_TO_TICKS(1500));
+    ba_set_volume(s_vol);
     if (s_say_kind == 0) {
         ESP_LOGI(TAG, "开机问候：准备播放「早上好」（%.2f 秒）",
                  (float)VOICE_GOOD_MORNING_SAMPLES / VA_SR);
@@ -477,11 +599,44 @@ static void heap_dbg(const char *where)
 static void ai_talk(const char *key, const char *host, const char *text);
 static void wake_reply_tts(const char *key, const char *host);
 
+/* 上传前把音量偏小的录音拉大（数字增益 1~4 倍，防削顶）：
+ * 离麦远 / 说话轻时原始 RMS 只有 300~800，云端 ASR 容易听错或听漏，
+ * 拉到 RMS 约 2200 再送，识别率明显更稳。 */
+static float boost_pcm(int16_t *p, int n)
+{
+    if (n <= 0) return 1.0f;
+    int64_t acc = 0;
+    int peak = 0;
+    for (int i = 0; i < n; i++) {
+        int v = p[i];
+        acc += (int64_t)v * v;
+        int a = v < 0 ? -v : v;
+        if (a > peak) peak = a;
+    }
+    if (peak == 0) return 1.0f;
+    float rms = (float)sqrt((double)(acc / n));
+    float gain = 2200.0f / (rms > 1.0f ? rms : 1.0f);
+    if (gain > 4.0f) gain = 4.0f;
+    float maxg = 30000.0f / (float)peak;
+    if (gain > maxg) gain = maxg;
+    if (gain < 1.15f) return 1.0f;      /* 本来够响就不动 */
+    for (int i = 0; i < n; i++) {
+        int v = (int)(p[i] * gain);
+        if (v > 32767) v = 32767;
+        if (v < -32768) v = -32768;
+        p[i] = (int16_t)v;
+    }
+    return gain;
+}
+
 static void handle_utterance(int samples, int64_t t_end)
 {
     const char *key  = web_monitor_api_key();
     const char *host = web_monitor_ai_host();
     if (!key || !key[0]) return;
+
+    float g = boost_pcm(s_pcm, samples);
+    if (g > 1.0f) ESP_LOGI(TAG, "录音增益 x%.2f 后上送", g);
 
     int hdr = wav_header(s_wav, samples);
     int bytes = hdr + samples * 2;
@@ -491,13 +646,15 @@ static void handle_utterance(int samples, int64_t t_end)
 
     char text[160] = {0};
     heap_dbg("ASR 前");
-    if (cloud_asr(s_wav, bytes, key, host, text, sizeof(text)) != 0) {
-        /* 偶发的网络抖动（上传到 3KB 卡住 / 连接超时）重试一次再判失败 */
-        ESP_LOGW(TAG, "ASR 第一次没成功，重试一次");
+    if (cloud_asr(s_wav, bytes, key, host, text, sizeof(text)) != 0 || text[0] == '\0') {
+        /* 偶发的网络抖动 / 空结果：重试一次再判失败 */
+        ESP_LOGW(TAG, "ASR 第一次没成功（或结果为空），重试一次");
         heap_dbg("ASR 第一次失败后");
-        if (cloud_asr(s_wav, bytes, key, host, text, sizeof(text)) != 0) {
+        text[0] = '\0';
+        if (cloud_asr(s_wav, bytes, key, host, text, sizeof(text)) != 0 || text[0] == '\0') {
             heap_dbg("ASR 失败后");
             ba_play_tone(400, 160, 6000);
+            voice_mute_after_play();
             return;
         }
     }
@@ -511,7 +668,14 @@ static void handle_utterance(int samples, int64_t t_end)
     normalize(text, norm, sizeof(norm));
     const char *wk = NULL;
     if (norm[0] != 0) {
-        for (int i = 0; WAKE_WORDS[i]; i++) {
+        /* 网页里设定的称呼也算唤醒词（默认「老傻子」，跟内置别名一起认） */
+        const char *aname = web_monitor_assistant_name();
+        if (aname && aname[0]) {
+            char an[64];
+            normalize(aname, an, sizeof(an));
+            if (an[0] && strstr(norm, an) != NULL) wk = aname;
+        }
+        for (int i = 0; !wk && WAKE_WORDS[i]; i++) {
             if (strstr(norm, WAKE_WORDS[i]) != NULL) { wk = WAKE_WORDS[i]; break; }
         }
     }
@@ -541,6 +705,16 @@ static void handle_utterance(int samples, int64_t t_end)
             s_awake_until = esp_timer_get_time() + SESSION_IDLE_US;
             ESP_LOGI(TAG, "开始连续对话会话（静默 %d 秒后退出）", (int)(SESSION_IDLE_US / 1000000));
         } else if (awake) {
+            /* 本地音量指令（不联网、不动 STM32），优先于 AI 对话 */
+            char vdesc[24] = {0};
+            if (local_volume_cmd(text, vdesc, sizeof(vdesc))) {
+                ESP_LOGI(TAG, "语音调音量「%s」→ %s", text, vdesc);
+                ba_play_tone(1500, 90, 6000);
+                voice_mute_after_play();
+                web_monitor_push_voice(text, vdesc, 1);
+                s_awake_until = esp_timer_get_time() + SESSION_IDLE_US;
+                return;
+            }
             /* 会话内、又不是固定命令 → 交给大模型自由对话 + 动作规划；
              * 回答播完后会话继续有效（续期），下一句不用再叫唤醒词 */
             ESP_LOGI(TAG, "交给 AI：「%s」", text);
@@ -757,7 +931,7 @@ static bool play_prompt_file(const char *path)
     }
     s_playing = true;
     s_play_t0 = esp_timer_get_time();
-    ba_set_volume(100);
+    ba_set_volume(s_vol);
     ba_keepalive_pause(true);
 
     int total = 0, fail = 0;
@@ -802,7 +976,7 @@ static void wake_reply_tts(const char *key, const char *host)
 
     s_playing = true;
     s_play_t0 = esp_timer_get_time();
-    ba_set_volume(100);
+    ba_set_volume(s_vol);
     if (s_play_lock) {
         xSemaphoreTake(s_play_lock, portMAX_DELAY);
     }
@@ -863,7 +1037,7 @@ static void ai_talk(const char *key, const char *host, const char *text)
 
     s_playing = true;
     s_play_t0 = esp_timer_get_time();
-    ba_set_volume(100);                 /* 播报一律拉满，避免"能听到但很小" */
+    ba_set_volume(s_vol);               /* 用当前设定音量（NVS 里存的值） */
     if (s_play_lock) {
         xSemaphoreTake(s_play_lock, portMAX_DELAY);
     }
@@ -930,18 +1104,21 @@ static void voice_task(void *arg)
 
         bool net = web_monitor_wifi_connected();
         bool key = web_monitor_ai_configured();
-        bool ok_now = (net && key);
+        bool use_ai = web_monitor_use_ai();
+        bool ok_now = (net && key && use_ai);
         if (ok_now != s_ready) {
             s_ready = ok_now;
             if (ok_now) ESP_LOGI(TAG, "语音已就绪：可以说「打开继电器」");
-            else        ESP_LOGW(TAG, "语音暂停：%s%s", net ? "" : "未联网 ",
-                                 key ? "" : "未配置 API Key");
+            else        ESP_LOGW(TAG, "语音暂停：%s%s%s", net ? "" : "未联网 ",
+                                 key ? "" : "未配置 API Key",
+                                 use_ai ? "" : "AI 已被网页手动关闭");
         }
         if (!s_ready) {
             if (esp_timer_get_time() - last_warn > 5000000) {
                 last_warn = esp_timer_get_time();
-                ESP_LOGW(TAG, "语音不可用：%s%s", net ? "已联网 " : "未联网 ",
-                         key ? "Key 已配" : "未配置 API Key");
+                ESP_LOGW(TAG, "语音不可用：%s%s%s", net ? "已联网 " : "未联网 ",
+                         key ? "Key 已配" : "未配置 API Key",
+                         use_ai ? "" : "，AI 开关已关闭");
             }
             vTaskDelay(pdMS_TO_TICKS(1000));
             continue;
@@ -1021,7 +1198,7 @@ static void voice_task(void *arg)
         }
 
         if (!rec) {
-            /* 等开口：一直往预录环塞，开口时能补回前 300ms */
+            /* 等开口：一直往预录环塞，开口时能补回前 500ms */
             memcpy(s_pre + (size_t)pre_w * VA_CHUNK, s_chunk,
                    VA_CHUNK * sizeof(int16_t));
             pre_w = (pre_w + 1) % PRE_CHUNKS;
@@ -1040,7 +1217,8 @@ static void voice_task(void *arg)
                 silence = 0;
                 loud = 0;
                 rec = true;
-                ESP_LOGI(TAG, "检测到说话，开始录音（电平 %d，预录 300ms）", rms);
+                ESP_LOGI(TAG, "检测到说话，开始录音（电平 %d，预录 %dms）",
+                         rms, PRE_CHUNKS * (VA_CHUNK * 1000 / VA_SR));
             }
             continue;
         }
@@ -1087,6 +1265,7 @@ static void voice_task(void *arg)
 
 esp_err_t voice_ai_start(void)
 {
+    volume_load();
     if (s_play_lock == NULL) {
         s_play_lock = xSemaphoreCreateMutex();
     }
@@ -1114,6 +1293,13 @@ const char *voice_ai_last_text(void)
 void voice_ai_say_cfg_done(void)
 {
     s_say_kind = 1;
+}
+
+/* 立刻播一遍开机提示音（自定义 /spiffs/boot.wav，没有就播内置「早上好」） */
+bool voice_ai_play_boot(void)
+{
+    s_say_kind = 2;
+    return true;
 }
 
 bool voice_ai_ask(const char *text)

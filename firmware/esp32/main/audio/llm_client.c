@@ -17,6 +17,7 @@
 #include "esp_crt_bundle.h"
 #include "esp_http_client.h"
 #include "esp_log.h"
+#include "../web_monitor.h"
 
 static const char *TAG = "llm";
 
@@ -25,9 +26,10 @@ static const char *TAG = "llm";
 #define HIST_TURNS       3
 #define HIST_LEN         256
 
-/* 系统提示词：口语化、短、不带 Markdown，并且只认这几个命令标记 */
-#define SYS_PROMPT \
-    "你叫「老傻子」，是装在一台热成像检验台机器人上的中文语音助手，别人问你是谁就答你叫老傻子。" \
+/* 系统提示词模板：口语化、短、不带 Markdown，并且只认这几个命令标记。
+ * 助手名字 %s 在运行时从网页配置里取（默认「老傻子」，可在配置页改称呼）。 */
+#define SYS_PROMPT_FMT \
+    "你叫「%s」，是装在一台热成像检验台机器人上的中文语音助手，别人问你是谁就答你叫%s。" \
     "说话自然、简短，回答控制在 60 字以内。" \
     "你的话会被直接朗读出来，所以绝对不要用 Markdown、列表符号、表情或括号注释。" \
     "你可以控制硬件，只有这些动作：relay_on(打开继电器) relay_off(关闭继电器) " \
@@ -100,7 +102,12 @@ esp_err_t llm_chat(const char *key, const char *host,
     cJSON *msgs = cJSON_AddArrayToObject(root, "messages");
     cJSON *sys = cJSON_CreateObject();
     cJSON_AddStringToObject(sys, "role", "system");
-    cJSON_AddStringToObject(sys, "content", SYS_PROMPT);
+    {
+        const char *nm = web_monitor_assistant_name();
+        static char sys_prompt[1024];
+        snprintf(sys_prompt, sizeof(sys_prompt), SYS_PROMPT_FMT, nm, nm);
+        cJSON_AddStringToObject(sys, "content", sys_prompt);
+    }
     cJSON_AddItemToArray(msgs, sys);
 
     for (int i = 0; i < s_hist_n; i++) {

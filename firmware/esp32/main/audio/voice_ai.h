@@ -35,6 +35,9 @@ const char *voice_ai_last_text(void);
  * 只是置个请求标志，真正的播放在语音任务里做，不会阻塞 HTTP 任务。 */
 void voice_ai_say_cfg_done(void);
 
+/* 立刻在喇叭里播一遍开机提示音（网页试听用）：有自定义 /spiffs/boot.wav 就播它 */
+bool voice_ai_play_boot(void);
+
 /* 手动发起一轮 AI 对话（网页 /api/ai?q=... 用，不用对着麦克风说话也能测
  * ASR 之后的 LLM+TTS 链路）。同样是置标志，真正的网络请求在语音任务里做。 */
 bool voice_ai_ask(const char *text);
@@ -55,6 +58,10 @@ typedef struct {
 } voice_play_stat_t;
 
 void voice_ai_play_stat(voice_play_stat_t *st);
+
+/* 音量（0~100）：存 NVS 重启保持；网页 /api/volume 和语音指令都走这里 */
+int voice_ai_volume_get(void);
+int voice_ai_volume_set(int vol);   /* 返回实际生效值（已限幅 0~100） */
 
 #ifdef __cplusplus
 }

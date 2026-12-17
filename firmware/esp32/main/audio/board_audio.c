@@ -89,6 +89,7 @@ static i2c_master_bus_handle_t s_bus;
 static i2s_chan_handle_t s_tx;
 static i2s_chan_handle_t s_rx;
 static esp_codec_dev_handle_t s_dev;
+static int s_user_vol = 100;        /* 用户设定音量（0~100），ba_set_volume 更新 */
 static bool s_ready;
 static ba_selftest_t s_st;
 
@@ -150,7 +151,7 @@ esp_err_t ba_play_start(const int16_t *stereo, int frames)
     /* 播报前把通路拉到最大：DAC 音量 100 + 功放使能脚显式拉高。
      * 之前只靠 esp_codec_dev 打开时的默认值，音量偏小，听感上像"没出声"。 */
     if (s_dev) {
-        esp_codec_dev_set_out_vol(s_dev, 100);
+        esp_codec_dev_set_out_vol(s_dev, s_user_vol);
     }
     gpio_set_direction((gpio_num_t)BA_PA_GPIO, GPIO_MODE_OUTPUT);
     gpio_set_level((gpio_num_t)BA_PA_GPIO, 1);
@@ -204,6 +205,9 @@ esp_err_t ba_pa_set(int level)
 /* 直接读 ES8311 寄存器：用来确认 DAC 有没有被静音、数字音量是不是 0 */
 esp_err_t ba_set_volume(int vol)
 {
+    if (vol < 0) vol = 0;
+    if (vol > 100) vol = 100;
+    s_user_vol = vol;
     if (s_dev == NULL) {
         return ESP_ERR_INVALID_STATE;
     }
