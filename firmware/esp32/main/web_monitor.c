@@ -34,6 +34,7 @@
 #include <sys/stat.h>
 
 #include "lwip/sockets.h"
+#include "netinet/tcp.h"
 #include "lwip/netdb.h"
 #include "esp_timer.h"
 #include "esp_heap_caps.h"
@@ -444,15 +445,22 @@ static esp_err_t send_file(httpd_req_t *req, const char *path, const char *mime)
     }
     httpd_resp_set_type(req, mime);
     char buf[512];
-    size_t n;
+    size_t n, total = 0;
+    int chunks = 0;
     while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
-        if (httpd_resp_send_chunk(req, buf, (ssize_t)n) != ESP_OK) {
+        esp_err_t e = httpd_resp_send_chunk(req, buf, (ssize_t)n);
+        if (e != ESP_OK) {
+            ESP_LOGW(TAG, "发送中断 %s: 第 %d 块（已发 %u 字节）err=%s",
+                     path, chunks, (unsigned)total, esp_err_to_name(e));
             fclose(f);
             return ESP_FAIL;
         }
+        total += n;
+        chunks++;
     }
     fclose(f);
     httpd_resp_send_chunk(req, NULL, 0);
+    ESP_LOGI(TAG, "已发送 %s: %u 字节 / %d 块", path, (unsigned)total, chunks);
     return ESP_OK;
 }
 
@@ -1667,14 +1675,30 @@ static httpd_uri_t uri_fallback = {
     .uri = "/*", .method = HTTP_GET, .handler = fallback_handler, .user_ctx = NULL,
 };
 
+/* 新连接 accept 后立刻开 TCP_NODELAY。
+ * 不开的话：httpd 的 chunked 响应每块会分 3 次 send（块长/数据/CRLF），
+ * Nagle 算法等对端延迟 ACK（Windows 默认 ~200ms），一块 512B 就要等半秒，
+ * 18KB 的 config 页要拖十几秒，浏览器看起来就是「一直转圈 / 白页」。 */
+static esp_err_t web_open_cb(httpd_handle_t hd, int sockfd)
+{
+    (void)hd;
+    int one = 1;
+    setsockopt(sockfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    return ESP_OK;
+}
+
 static void start_http(void)
 {
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
+    cfg.open_fn = web_open_cb;
     cfg.server_port = HTTP_PORT;
     cfg.uri_match_fn = httpd_uri_match_wildcard;
     cfg.stack_size = 6144;
-    cfg.lru_purge_enable = true;
-    cfg.max_open_sockets = 7;      /* 多页面 + 状态轮询，别把连接数卡死 */
+    cfg.task_priority = 7;           /* 默认 5，低于热像转发任务(6)：网页发送会被饿死只剩响应头 */
+    cfg.lru_purge_enable = false;    /* 禁止为了新连接掐掉正在传的 socket（否则网页只加载一半变白页） */
+    /* 上限里含 3 个 httpd 内部保留 socket：原来 7 实际只够 4 个客户端，
+     * 浏览器一页并发 6 个连接（html/css/js/status/图片/ws）就会把正在下发的页面挤掉 */
+    cfg.max_open_sockets = 12;     /* 含 3 个内部保留 → 9 个客户端并发（LWIP_MAX_SOCKETS 已提到 20） */
     cfg.max_uri_handlers  = 40;    /* 默认 8；注册满了会静默失败，兜底路由最先被丢，宁大勿小 */
     cfg.recv_wait_timeout = 8;
     cfg.send_wait_timeout = 8;

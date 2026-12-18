@@ -580,7 +580,7 @@ static void th_build_indices(const uint16_t *pixels)
         if ((++logged % 30u) == 0u) {
             int32_t tm = th_temp_tenths(s_pt_max.mc);
             int32_t tn = th_temp_tenths(s_pt_min.mc);
-            ESP_LOGI(TAG, "极值 max raw=%u → %s%d.%d℃ @(%d,%d)  "
+            ESP_LOGD(TAG, "极值 max raw=%u → %s%d.%d℃ @(%d,%d)  "
                           "min raw=%u → %s%d.%d℃  fpa=%" PRIu32,
                      s_pt_max.raw,
                      tm < 0 ? "-" : "", (tm < 0 ? -tm : tm) / 10, (tm < 0 ? -tm : tm) % 10,
@@ -959,7 +959,7 @@ static void th_stream_task(void *arg)
         if (s_stream_res.actual_num_bytes > 0) {
             static uint32_t chunks;
             if ((++chunks % 50u) == 1u) {
-                ESP_LOGI(TAG, "取流分块 #%" PRIu32 ": %d 字节", chunks,
+                ESP_LOGD(TAG, "取流分块 #%" PRIu32 ": %d 字节", chunks,
                          s_stream_res.actual_num_bytes);
             }
             th_feed_stream(ctx, tr->data_buffer, (size_t)s_stream_res.actual_num_bytes);
@@ -1032,7 +1032,7 @@ static void th_on_frame(th_ctx_t *ctx)
     static uint32_t logged;
     if (logged < 3u || (ctx->frame_count % 30u) == 0u) {
         logged++;
-        ESP_LOGI(TAG, "帧=%" PRIu32 " fpa=%" PRIu32 " ffc=%d",
+        ESP_LOGD(TAG, "帧=%" PRIu32 " fpa=%" PRIu32 " ffc=%d",
                  ctx->frame_count, s_fpa_raw, ctx->ffc_done ? 1 : 0);
     }
 }
@@ -1462,7 +1462,7 @@ esp_err_t thermal_run(void)
                 }
                 if ((sent % 30u) == 0u) {
                     int64_t ms = (esp_timer_get_time() - t0) / 1000;
-                    ESP_LOGI(TAG, "已发 %" PRIu32 " 帧 / %lld ms  ≈ %.1f fps，单帧 %lld ms",
+                    ESP_LOGD(TAG, "已发 %" PRIu32 " 帧 / %lld ms  ≈ %.1f fps，单帧 %lld ms",
                              sent, (long long)ms,
                              ms > 0 ? (double)sent * 1000.0 / (double)ms : 0.0,
                              (long long)((te - ts) / 1000));
@@ -1483,7 +1483,7 @@ esp_err_t thermal_run(void)
         {
             static uint32_t loops;
             if ((++loops % 300u) == 0u) {
-                ESP_LOGI(TAG, "loop alive: ready=%d dev=%p seq=%" PRIu32,
+                ESP_LOGD(TAG, "loop alive: ready=%d dev=%p seq=%" PRIu32,
                          ctx->frame_ready ? 1 : 0, (void *)ctx->dev_hdl, ctx->frame_seq);
             }
         }
