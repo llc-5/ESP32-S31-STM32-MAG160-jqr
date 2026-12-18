@@ -930,7 +930,12 @@ static void th_stream_task(void *arg)
 
     err = usb_host_transfer_alloc(STREAM_CHUNK, 0, &tr);
     if (err != ESP_OK || tr == NULL) {
-        ESP_LOGE(TAG, "分配 EP 0x81 transfer 失败");
+        ESP_LOGE(TAG, "分配 EP 0x81 transfer 失败（%s）：内部堆=%u 最大块=%u DMA=%u",
+                 esp_err_to_name(err),
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA));
+        vTaskDelete(NULL);
         return;
     }
 

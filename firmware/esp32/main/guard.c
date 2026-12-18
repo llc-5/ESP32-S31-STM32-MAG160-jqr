@@ -195,6 +195,9 @@ static bool try_mount_sd(void)
     if (e != ESP_OK) {
         ESP_LOGW(TAG, "SD 卡挂载失败（CS=IO%d SCK=IO%d MOSI=IO%d MISO=IO%d）：%s → 回退 SPIFFS",
                  SD_PIN_CS, SD_PIN_SCK, SD_PIN_MOSI, SD_PIN_MISO, esp_err_to_name(e));
+        /* 关键：挂载失败必须释放 SPI 总线（含 DMA 描述符/内部 RAM 缓冲），
+         * 否则 USB 热像取流 usb_host_transfer_alloc 会因为内部 RAM 不足而失败并重启 */
+        spi_bus_free(host.slot);
         return false;
     }
     ESP_LOGI(TAG, "SPI SD 卡已挂载 /sd（CS=IO%d SCK=IO%d MOSI=IO%d MISO=IO%d）",
@@ -516,37 +519,63 @@ static void try_ai_compare(bool allow_speak)
 /* ---------------------------------------------------------------------------
  * 后台任务：处理触发（存图 + AI + 播报）与失败补发
  * ------------------------------------------------------------------------- */
+static volatile bool s_worker_running;
+
+/* 重型任务（只在触发后临时创建，12KB 内部栈）：
+ * 保存事件图 PNG → 云端 AI 对比/播报 → 失败每 15s 补发 */
+static void guard_worker_task(void *arg)
+{
+    (void)arg;
+    const int my_seq = s_ev_seq;
+
+    /* 1) 保存当前图 PNG（基准图在继电器闭合时已保存） */
+    uint8_t *snap = heap_caps_malloc(FRAME_N, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (snap) {
+        xSemaphoreTake(s_mtx, portMAX_DELAY);
+        memcpy(snap, s_evt_now, FRAME_N);
+        xSemaphoreGive(s_mtx);
+        save_png(s_path_now, snap, &s_png_now, &s_png_now_len);
+        heap_caps_free(snap);
+    }
+
+    /* 2) AI 对比 + 播报（先断继电器已经在 thermal 任务里做完了） */
+    try_ai_compare(true);
+
+    /* 3) 失败补发：每 15s 重试一次 AI 对比（不重复播报）；有新事件则退出让位 */
+    while (s_ev_pending_ai && s_ev_ai_state == AI_STATE_FAIL && s_ev_seq == my_seq) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        if (s_ev_seq != my_seq) break;
+        int64_t now = esp_timer_get_time() / 1000;
+        if (s_ev_pending_ai && s_ev_ai_state == AI_STATE_FAIL &&
+            now - s_ev_last_try_ms > 15000 &&
+            web_monitor_wifi_connected() && web_monitor_ai_configured()) {
+            ESP_LOGI(TAG, "补发 AI 对比（seq=%d）…", s_ev_seq);
+            try_ai_compare(false);
+        }
+    }
+    s_worker_running = false;
+    vTaskDelete(NULL);
+}
+
+/* 轻量监听任务（开机常驻，4KB 栈）：只等触发队列，收到后再临时创建 12KB 对比任务。
+ * 这样开机不会因为多占 12KB 内部 RAM 而让 USB 热像取流的 DMA 传输分配失败。 */
 static void guard_task(void *arg)
 {
     (void)arg;
     for (;;) {
         int lvl = 0;
-        if (xQueueReceive(s_q, &lvl, pdMS_TO_TICKS(500)) == pdTRUE) {
-            /* 1) 保存当前图 PNG（基准图在继电器闭合时已保存） */
-            xSemaphoreTake(s_mtx, portMAX_DELAY);
-            uint8_t *snap = heap_caps_malloc(FRAME_N, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-            if (snap) memcpy(snap, s_evt_now, FRAME_N);
-            xSemaphoreGive(s_mtx);
-
-            if (snap) {
-                save_png(s_path_now, snap, &s_png_now, &s_png_now_len);
-                heap_caps_free(snap);
+        if (xQueueReceive(s_q, &lvl, portMAX_DELAY) == pdTRUE) {
+            /* 等上一次对比任务退出（有新事件时它会自己让位） */
+            int wait = 0;
+            while (s_worker_running && wait++ < 100) {
+                vTaskDelay(pdMS_TO_TICKS(200));
             }
-            /* 2) AI 对比 + 播报（先断继电器已经在 thermal 任务里做完了） */
-            try_ai_compare(true);
-            continue;
-        }
-
-        /* 失败补发：每 15s 重试一次 AI 对比（不重复播报） */
-        if (s_ev_pending_ai && s_ev_ai_state == AI_STATE_FAIL) {
-            int64_t now = esp_timer_get_time() / 1000;
-            if (now - s_ev_last_try_ms > 15000) {
-                if (web_monitor_wifi_connected() && web_monitor_ai_configured()) {
-                    ESP_LOGI(TAG, "补发 AI 对比（seq=%d）…", s_ev_seq);
-                    try_ai_compare(false);
-                } else {
-                    s_ev_last_try_ms = now;
-                }
+            s_worker_running = true;
+            if (xTaskCreate(guard_worker_task, "guard_work", 12288, NULL, 5, NULL) != pdPASS) {
+                ESP_LOGE(TAG, "创建 AI 对比任务失败（内存不足）→ 仅本地兜底播报");
+                s_ev_ai_state = AI_STATE_FAIL;
+                voice_ai_play_local_alert();
+                s_worker_running = false;
             }
         }
     }
@@ -770,8 +799,8 @@ esp_err_t guard_init(void)
 esp_err_t guard_start(void)
 {
     if (!s_inited) return ESP_ERR_INVALID_STATE;
-    /* 栈 12KB：里面跑 TLS 视觉对比请求 */
-    BaseType_t r = xTaskCreatePinnedToCore(guard_task, "guard", 12288, NULL, 4, &s_task, 0);
+    /* 4KB 轻量监听任务（重型 AI 对比任务在触发后临时创建，见 guard_task 注释） */
+    BaseType_t r = xTaskCreatePinnedToCore(guard_task, "guard", 4096, NULL, 4, &s_task, 0);
     if (r != pdPASS) return ESP_ERR_NO_MEM;
     ESP_LOGI(TAG, "过热保护任务已启动");
     return ESP_OK;

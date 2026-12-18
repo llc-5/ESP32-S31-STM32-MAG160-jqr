@@ -112,6 +112,11 @@ void app_main(void)
         ESP_LOGE(TAG, "过热保护初始化失败（保护功能不可用）");
     }
     guard_start();
+    ESP_LOGI(TAG, "内部RAM: 空闲=%u 最大块=%u DMA=%u PSRAM空闲=%u",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
 
     /* UART 链路初始化（thermal 内也会调 th_link_init，重复初始化幂等） */
     ESP_ERROR_CHECK(uart_link_init());
