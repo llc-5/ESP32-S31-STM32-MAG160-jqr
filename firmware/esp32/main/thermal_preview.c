@@ -48,6 +48,7 @@
 #include "temp_lut.h"
 #include "thermal_preview.h"
 #include "web_monitor.h"
+#include "guard.h"
 
 static const char *TAG = "THERMAL";
 
@@ -1435,6 +1436,10 @@ esp_err_t thermal_run(void)
                                        s_pt_max.valid ? s_pt_max.mc : 0,
                                        s_pt_min.valid ? s_pt_min.mc : 0,
                                        s_fpa_raw, fps);
+                /* 过热保护：喂 160×120 正视图（不随显示方向旋转）+ 最高/最低温度 */
+                guard_on_frame(s_idx, LINK_PIX_W, LINK_PIX_H,
+                               s_pt_max.valid ? s_pt_max.mc : 0,
+                               s_pt_min.valid ? s_pt_min.mc : 0, fps);
             }
 
             int64_t ts = esp_timer_get_time();

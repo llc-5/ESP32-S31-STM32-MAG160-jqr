@@ -63,6 +63,14 @@ void voice_ai_play_stat(voice_play_stat_t *st);
 int voice_ai_volume_get(void);
 int voice_ai_volume_set(int vol);   /* 返回实际生效值（已限幅 0~100） */
 
+/* ---- 过热保护语音接口（guard.c 调用） ---- */
+bool voice_ai_speak(const char *text);   /* 排队在线 TTS 播报（报警 AI 结论）；不可用返回 false */
+void voice_ai_play_local_alert(void);    /* 本地预置兜底「温度异常，已断电」 */
+void voice_ai_ask_power(void);           /* 播「已解除锁定，是否上电？请说上电」并等待「上电」口令 */
+void voice_ai_clear_await_power(void);   /* 清除等待上电确认状态 */
+void voice_ai_reset_guard(void);         /* 解除过热锁定（网页按钮用） */
+bool voice_ai_guard_locked(void);        /* 当前是否锁定 */
+
 #ifdef __cplusplus
 }
 #endif

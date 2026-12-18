@@ -17,6 +17,10 @@ extern const int16_t VOICE_CFG_DONE[];
 extern const unsigned VOICE_CFG_DONE_SAMPLES;   /* 单声道样本数 */
 extern const int16_t VOICE_GOOD_MORNING[];
 extern const unsigned VOICE_GOOD_MORNING_SAMPLES;   /* 单声道样本数 */
+extern const int16_t VOICE_OVERHEAT_CUT[];
+extern const unsigned VOICE_OVERHEAT_CUT_SAMPLES;
+extern const int16_t VOICE_ASK_POWER[];
+extern const unsigned VOICE_ASK_POWER_SAMPLES;
 
 #ifdef __cplusplus
 }

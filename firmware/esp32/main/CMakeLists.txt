@@ -1,5 +1,5 @@
 idf_component_register(
-    SRCS "main.c" "thermal_preview.c" "uart_link.c" "cmd_link.c" "web_monitor.c"
+    SRCS "main.c" "thermal_preview.c" "uart_link.c" "cmd_link.c" "web_monitor.c" "guard.c"
          "audio/board_audio.c" "audio/voice_ai.c" "audio/voice_prompt.c"
          "audio/llm_client.c" "audio/ds_tts.c"
     INCLUDE_DIRS "." "audio"

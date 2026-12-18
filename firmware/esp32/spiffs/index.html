@@ -30,6 +30,42 @@
 </nav>
 
 <main>
+  <!-- 过热保护面板 -->
+  <div class="card" id="guardCard" style="margin-bottom:16px">
+    <h2>过热保护 <span id="gd-badge" class="small muted"></span></h2>
+    <div class="grid4" style="margin-top:6px">
+      <div class="stat"><div class="k">保护状态</div><div class="v" id="gd-state">--</div></div>
+      <div class="stat"><div class="k">当前最高温</div><div class="v hot" id="gd-cur">--</div></div>
+      <div class="stat"><div class="k">报警 / 损坏阈值</div><div class="v" id="gd-thr">--</div></div>
+      <div class="stat"><div class="k">存储 / 事件</div><div class="v" id="gd-seq">--</div></div>
+    </div>
+    <div class="kv" style="margin-top:8px"><span>最近事件</span><b id="gd-evt">无</b></div>
+    <div class="kv"><span>云端 AI 对比结论</span><b id="gd-ai" style="max-width:70%;text-align:right">--</b></div>
+    <div class="row" style="margin-top:10px;flex-wrap:wrap;gap:8px;align-items:center">
+      <button id="btnGuardReset" class="primary">解除锁定（人工确认）</button>
+      <label class="small muted">报警 ℃ <input id="inTw" type="number" step="0.5" min="10" max="150" style="width:76px"></label>
+      <label class="small muted">持续 ms <input id="inWms" type="number" step="500" min="100" style="width:90px"></label>
+      <label class="small muted">损坏 ℃ <input id="inTc" type="number" step="0.5" min="10" max="150" style="width:76px"></label>
+      <label class="small muted">连续帧 <input id="inCn" type="number" step="1" min="1" max="30" style="width:64px"></label>
+      <button id="btnGuardSave">保存阈值</button>
+      <span class="small muted" id="gd-msg"></span>
+    </div>
+    <div class="grid2" style="margin-top:10px">
+      <div>
+        <div class="small muted">上电基准热像图</div>
+        <img id="gd-img-base" alt="尚未抓取基准图" style="width:100%;max-width:340px;image-rendering:pixelated;border-radius:6px;margin-top:4px;display:none">
+      </div>
+      <div>
+        <div class="small muted">触发报警/损坏时的热像图</div>
+        <img id="gd-img-now" alt="暂无事件图" style="width:100%;max-width:340px;image-rendering:pixelated;border-radius:6px;margin-top:4px;display:none">
+      </div>
+    </div>
+    <p class="small muted" style="margin-top:6px">
+      规则：先断开继电器并锁定 → 本地播报「温度异常，已断电」→ 云端 AI 对比基准图与当前图并播报结论（断网会每 15 秒补发一次）。
+      锁定后只有人工点「解除锁定」，喇叭才会问「是否上电」，说「上电」或点继电器按钮才会重新供电。
+    </p>
+  </div>
+
   <div class="grid2">
     <!-- 左：热成像状态（画面只显示在本地屏，网页不再传热像图） -->
     <div class="card">
@@ -82,6 +118,76 @@
 <script>
 const el = id => document.getElementById(id);
 
+/* ---- 过热保护面板 ---- */
+let gdInit = false, gdPrevRelay = 0, gdBaseNonce = 0;
+const gdT = v => (v / 100).toFixed(1) + '℃';
+function gdImg(id, url) {
+  const im = el(id);
+  if (!url) { im.style.display = 'none'; return; }
+  if (im.getAttribute('data-u') === url) { return; }
+  im.setAttribute('data-u', url);
+  im.onload = () => { im.style.display = 'block'; };
+  im.onerror = () => { im.style.display = 'none'; };
+  im.src = url;
+}
+function paintGuard(g, o) {
+  if (!g) return;
+  const st = el('gd-state');
+  if (g.locked) { st.textContent = '已锁定（已断电）'; st.className = 'v warn'; }
+  else if (g.relay) { st.textContent = '监测中（已上电）'; st.className = 'v ok'; }
+  else { st.textContent = '待机（未上电）'; st.className = 'v'; }
+  el('gd-cur').textContent = (o && o.tmax) ? gdT(o.tmax) : '--';
+  el('gd-thr').textContent = (g.tw / 10).toFixed(1) + '℃ / ' + (g.tc / 10).toFixed(1) + '℃';
+  el('gd-seq').textContent = '#' + g.seq + (g.sd ? ' · TF卡' : ' · SPIFFS');
+  el('gd-badge').textContent = g.locked ? '· 过热锁定中，需人工解除' : (g.relay ? '· 正在监测' : '');
+
+  if (!gdInit) {
+    gdInit = true;
+    el('inTw').value = g.tw / 10;
+    el('inTc').value = g.tc / 10;
+    el('inWms').value = g.wms;
+    el('inCn').value = g.cn;
+  }
+
+  if (g.seq > 0) {
+    const lv = g.level === 2 ? '损坏温度档' : '报警温度档';
+    el('gd-evt').textContent = '#' + g.seq + ' ' + lv + ' · 触发时最高 ' + gdT(g.tmax) +
+      '（上电基准 ' + gdT(g.btmax) + '）';
+  } else {
+    el('gd-evt').textContent = '无';
+  }
+  if (g.ai === 1) el('gd-ai').textContent = '对比中…';
+  else if (g.ai === 2) el('gd-ai').textContent = g.aitext || '已完成';
+  else if (g.ai === 3) el('gd-ai').textContent = '云端失败，等待联网补发…';
+  else el('gd-ai').textContent = '--';
+
+  /* 图片：基准图在继电器合上或已有事件后显示；事件图在 seq>0 后显示 */
+  if (g.relay && !gdPrevRelay) gdBaseNonce++;
+  gdPrevRelay = g.relay ? 1 : 0;
+  if (g.relay || g.seq > 0) gdImg('gd-img-base', '/api/guard/img?t=base&k=' + gdBaseNonce + '-' + g.ts);
+  else gdImg('gd-img-base', '');
+  if (g.seq > 0) gdImg('gd-img-now', '/api/guard/img?t=now&k=' + g.seq);
+  else gdImg('gd-img-now', '');
+}
+el('btnGuardReset').onclick = () => {
+  fetch('/api/guard/reset', { method: 'POST' }).then(r => r.json()).then(() => {
+    el('gd-msg').textContent = '已解除锁定，请说「上电」或点控制页继电器按钮';
+  }).catch(() => { el('gd-msg').textContent = '请求失败'; });
+};
+el('btnGuardSave').onclick = () => {
+  const body = {
+    tw: Math.round(parseFloat(el('inTw').value) * 10),
+    tc: Math.round(parseFloat(el('inTc').value) * 10),
+    wms: Math.round(parseFloat(el('inWms').value)),
+    cn: Math.round(parseFloat(el('inCn').value))
+  };
+  fetch('/api/guard/thr', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+    .then(r => r.json()).then(j => {
+      el('gd-msg').textContent = j.ok ? '阈值已保存（重启保持）' : ('保存失败：' + (j.err || ''));
+      if (j.ok) gdInit = false;
+    }).catch(() => { el('gd-msg').textContent = '保存失败'; });
+};
+
 /* 热成像状态文字：th=1 最近 3 秒内有新帧 → 正在成像 */
 function paintThermal(o) {
   const e = el('st-th');
@@ -101,7 +207,7 @@ function paintThermal(o) {
 /* 状态每秒拉一次：热成像是否在成像、温度、帧率、继电器、电机、IP、WiFi/Key */
 setInterval(() => {
   fetch('/api/status', { cache: 'no-store' })
-    .then(r => r.json()).then(o => { MAG.applyStatus(o); paintThermal(o); }).catch(() => {});
+    .then(r => r.json()).then(o => { MAG.applyStatus(o); paintThermal(o); paintGuard(o.guard, o); }).catch(() => {});
 }, 1000);
 
 /* 日志筛选 */
@@ -131,6 +237,7 @@ fetch('/api/status', { cache: 'no-store' }).then(r => r.json()).then(o => {
   MAG.state.wifi = !!o.wifi; MAG.state.key = !!o.key;
   MAG.updateBanner();
   paintThermal(o);
+  paintGuard(o.guard, o);
 }).catch(() => { });
 </script>
 </body>

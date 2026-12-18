@@ -28,6 +28,14 @@ extern "C" {
 esp_err_t llm_chat(const char *key, const char *host,
                    const char *user_text, char *out_reply, size_t cap);
 
+/* 视觉对比：把两张 PNG 图（基准/当前热像）和文字 prompt 一起发给 deepseek-flash，
+ * 返回模型的中文回答（用于报警播报/网页显示）。 */
+esp_err_t llm_vision_compare(const char *key, const char *host,
+                             const char *prompt,
+                             const uint8_t *png_a, size_t len_a,
+                             const uint8_t *png_b, size_t len_b,
+                             char *out_reply, size_t cap);
+
 /* 清空对话历史（换 Key、重启对话、网页点「清空」时用） */
 void llm_reset_history(void);
 

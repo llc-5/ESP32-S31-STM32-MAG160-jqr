@@ -32,6 +32,7 @@
 #include "../web_monitor.h"
 #include "../cmd_link.h"
 #include "../link_cmd.h"
+#include "../guard.h"
 
 static const char *TAG = "VAI";
 
@@ -66,6 +67,9 @@ static void voice_mute_after_play(void);
 static volatile int  s_say_kind;                   /* 0=无 1=配置完成 2=早上好；由提示音任务消费 */
 static volatile bool s_ask_pending;                /* 网页手动发起的一轮 AI 对话在排队 */
 static char          s_ask_text[160];
+static volatile bool s_speak_pending;              /* 报警/提示文案 TTS 播报在排队 */
+static char          s_speak_text[400];
+static volatile bool s_await_power;                /* 已播「是否上电」：等用户说「上电」 */
 static volatile bool s_asr_test_pending;           /* /api/asrtest 自测请求 */
 static volatile int  s_asr_test_rc = -2;           /* 上次自测结果：-2=没跑过 */
 static char          s_asr_test_text[160];
@@ -214,6 +218,8 @@ static const rule_t RULES[] = {
     { "motor_left", { "左转","向左","往左转","左拐", NULL }, CMD_MOTOR_LEFT },
     { "motor_right",{ "右转","向右","往右转","右拐", NULL }, CMD_MOTOR_RIGHT },
     { "motor_stop", { "停止","停下","停车","停下来","停转", NULL }, CMD_MOTOR_STOP },
+    /* 解锁后「是否上电」的人工确认口令：只有听到「上电」才闭合继电器 */
+    { "power_on",   { "上电","恢复供电","通电", NULL }, 0xFE },
 };
 
 static int match_rule(const char *text)
@@ -475,6 +481,14 @@ static void prompt_task(void *arg)
         if (kind == 1) {
             ESP_LOGI(TAG, "播放提示音「配置完成咯」");
             play_prompt(VOICE_CFG_DONE, VOICE_CFG_DONE_SAMPLES);
+        } else if (kind == 3) {
+            ESP_LOGI(TAG, "播放本地兜底报警语音「温度异常，已断电」");
+            ba_set_volume(s_vol);
+            play_prompt(VOICE_OVERHEAT_CUT, VOICE_OVERHEAT_CUT_SAMPLES);
+        } else if (kind == 4) {
+            ESP_LOGI(TAG, "播放本地提示音「已解除锁定，是否上电？请说上电」");
+            ba_set_volume(s_vol);
+            play_prompt(VOICE_ASK_POWER, VOICE_ASK_POWER_SAMPLES);
         } else if (play_prompt_file("/spiffs/boot.wav")) {
             ESP_LOGI(TAG, "播放开机提示音（自定义录音 /spiffs/boot.wav）");
         } else {
@@ -692,6 +706,12 @@ static void handle_utterance(int samples, int64_t t_end)
     bool awake = (t_end < s_awake_until);
 
     int r = match_rule(text);
+    bool is_power_cmd = (r >= 0 && RULES[r].cmd == 0xFE);
+    if (!awake && is_power_cmd && s_await_power) {
+        /* 解锁后喇叭问「是否上电」，此时用户直接说「上电」即可，不用先叫唤醒词 */
+        awake = true;
+        ESP_LOGI(TAG, "等待上电确认中：直接接受「%s」", text);
+    }
 
     if (r < 0) {
         /* 只说了唤醒词（"小热"/"老傻子"）：开门，不浪费一次对话 */
@@ -735,16 +755,61 @@ static void handle_utterance(int samples, int64_t t_end)
         voice_mute_after_play();
         return;
     }
-    uint8_t res = 0xff;
-    esp_err_t e = cmd_link_send_arg(RULES[r].cmd, 0, &res);
-    bool ok = (e == ESP_OK && res == CMD_RESULT_OK);
+    if (is_power_cmd) {
+        int pr = guard_power_on();
+        if (pr == 0) {
+            s_await_power = false;
+            ESP_LOGI(TAG, "语音「%s」→ 人工确认上电，继电器已闭合", text);
+            ba_play_tone(1500, 90, 7000);
+            web_monitor_push_voice(text, "power_on", 1);
+        } else if (pr == 1) {
+            s_await_power = false;
+            ESP_LOGW(TAG, "语音「%s」→ 拒绝：处于过热锁定状态，请先解除锁定", text);
+            ba_play_tone(400, 180, 6000);
+            web_monitor_push_voice(text, "已锁定，请先解除锁定", 0);
+        } else {
+            ESP_LOGE(TAG, "语音「%s」→ 上电失败（继电器链路异常）", text);
+            ba_play_tone(400, 180, 6000);
+            web_monitor_push_voice(text, "上电失败", 0);
+            s_await_power = true;       /* 留在等待确认状态，可再说一次「上电」 */
+        }
+        voice_mute_after_play();
+        s_awake_until = esp_timer_get_time() + SESSION_IDLE_US;
+        return;
+    }
 
+    if (RULES[r].cmd == CMD_RELAY_ON && guard_locked()) {
+        ESP_LOGW(TAG, "语音「%s」→ 拒绝：过热保护已锁定，请先解除锁定", text);
+        ba_play_tone(400, 180, 6000);
+        voice_mute_after_play();
+        web_monitor_push_voice(text, "已锁定，请先解除锁定", 0);
+        s_awake_until = esp_timer_get_time() + SESSION_IDLE_US;
+        return;
+    }
+
+    bool ok = false;
+    if (RULES[r].cmd == CMD_RELAY_ON || RULES[r].cmd == CMD_RELAY_OFF) {
+        /* 继电器统一走 guard：上电瞬间抓基准图 + 开启阈值监测，断电时停止监测 */
+        ok = guard_set_relay(RULES[r].cmd == CMD_RELAY_ON);
+        if (ok) {
+            ESP_LOGI(TAG, "语音「%s」→ 已下发 %s（经 guard 执行成功）", text, RULES[r].name);
+        } else {
+            ESP_LOGE(TAG, "语音「%s」→ %s 执行失败（guard/STM32 链路）", text, RULES[r].name);
+        }
+    } else {
+        uint8_t res = 0xff;
+        esp_err_t e = cmd_link_send_arg(RULES[r].cmd, 0, &res);
+        ok = (e == ESP_OK && res == CMD_RESULT_OK);
+        if (ok) {
+            ESP_LOGI(TAG, "语音「%s」→ 已下发 %s（STM32 执行成功）", text, RULES[r].name);
+        } else {
+            ESP_LOGE(TAG, "语音「%s」→ 命令链路失败：%s（STM32 回 0x%02X）",
+                     text, esp_err_to_name(e), res);
+        }
+    }
     if (ok) {
-        ESP_LOGI(TAG, "语音「%s」→ 已下发 %s（STM32 执行成功）", text, RULES[r].name);
         ba_play_tone(1500, 90, 7000);
     } else {
-        ESP_LOGE(TAG, "语音「%s」→ 命令链路失败：%s（STM32 回 0x%02X）",
-                 text, esp_err_to_name(e), res);
         ba_play_tone(400, 180, 6000);
     }
     voice_mute_after_play();
@@ -825,6 +890,25 @@ static int strip_cmds(const char *reply, char *out, size_t cap,
         if (r < 0) {
             ESP_LOGW(TAG, "AI 给了不认识的命令：%.*s", nlen, nm);
             (*fail_cnt)++;
+        } else if (RULES[r].cmd == 0xFE) {
+            /* 「上电」只允许由用户语音/网页触发，不允许 AI 自行决定上电 */
+            ESP_LOGW(TAG, "AI 试图执行「%s」→ 拒绝（需人工确认）", RULES[r].name);
+            (*fail_cnt)++;
+        } else if (RULES[r].cmd == CMD_RELAY_ON || RULES[r].cmd == CMD_RELAY_OFF) {
+            if (guard_set_relay(RULES[r].cmd == CMD_RELAY_ON)) {
+                ESP_LOGI(TAG, "AI 规划动作「%s」→ 成功（经 guard）", RULES[r].name);
+                (*ok_cnt)++;
+            } else {
+                ESP_LOGE(TAG, "AI 规划动作「%s」→ 失败/被锁定拒绝", RULES[r].name);
+                (*fail_cnt)++;
+            }
+            size_t nl = strlen(RULES[r].name);
+            if (cn + nl + 2 < cmds_cap) {
+                if (cn > 0) cmds[cn++] = ',';
+                memcpy(cmds + cn, RULES[r].name, nl);
+                cn += nl;
+                cmds[cn] = 0;
+            }
         } else {
             uint8_t res = 0xff;
             esp_err_t e2 = cmd_link_send_arg(RULES[r].cmd, 0, &res);
@@ -1073,6 +1157,42 @@ static void ai_talk(const char *key, const char *host, const char *text)
              (unsigned)(uxTaskGetStackHighWaterMark(NULL) * sizeof(StackType_t)));
 }
 
+/* 在线 TTS 播一段文本（报警 AI 结论 / 解锁提示等）：和 ai_talk 相同的独占 I2S 流程 */
+static bool speak_text(const char *key, const char *host, const char *text)
+{
+    if (!key || !key[0] || !text || !text[0]) return false;
+
+    tts_stat_t ts;
+    memset(&ts, 0, sizeof(ts));
+
+    s_playing = true;
+    s_play_t0 = esp_timer_get_time();
+    ba_set_volume(s_vol);
+    if (s_play_lock) {
+        xSemaphoreTake(s_play_lock, portMAX_DELAY);
+    }
+    ba_keepalive_pause(true);
+    esp_err_t terr = tts_stream(key, host, NULL, text, tts_play_cb, &ts);
+    vTaskDelay(pdMS_TO_TICKS(120));
+    ba_keepalive_pause(false);
+    voice_mute_after_play();
+    s_playing = false;
+    if (s_play_lock) {
+        xSemaphoreGive(s_play_lock);
+    }
+    s_play_blocks = ts.samples / 1600 + 1;
+    s_play_ms = ts.elapsed_ms;
+    s_play_fail = (terr == ESP_OK) ? 0 : 1;
+    if (terr == ESP_OK) {
+        s_play_done++;
+        ESP_LOGI(TAG, "TTS 播报完成：「%s」（%.2f 秒）", text, (float)ts.samples / 16000.0f);
+    } else {
+        ESP_LOGW(TAG, "TTS 播报失败（HTTP %d）：「%s」→ 回退本地兜底语音", ts.http, text);
+        s_say_kind = 3;         /* 播放本地预置「温度异常，已断电」 */
+    }
+    return terr == ESP_OK;
+}
+
 static int rms_of(const int16_t *p, int n)
 {
     int64_t acc = 0;
@@ -1113,6 +1233,19 @@ static void voice_task(void *arg)
                                  key ? "" : "未配置 API Key",
                                  use_ai ? "" : "AI 已被网页手动关闭");
         }
+        /* 过热报警 / 解锁确认的在线播报请求：即使 AI 对话开关关闭，只要联网+有 Key 也应能播（报警不依赖 AI 开关） */
+        if (s_speak_pending) {
+            s_speak_pending = false;
+            if (net && key) {
+                ESP_LOGI(TAG, "播报队列：在线 TTS「%s」", s_speak_text);
+                speak_text(web_monitor_api_key(), web_monitor_ai_host(), s_speak_text);
+            } else {
+                ESP_LOGW(TAG, "播报队列：未联网/无 Key，改用本地兜底语音");
+                s_say_kind = 3;
+            }
+            continue;
+        }
+
         if (!s_ready) {
             if (esp_timer_get_time() - last_warn > 5000000) {
                 last_warn = esp_timer_get_time();
@@ -1333,4 +1466,48 @@ int voice_ai_asr_test_result(char *out, size_t cap)
         out[cap - 1] = '\0';
     }
     return s_asr_test_rc;
+}
+
+/* ---------------- 过热保护相关语音接口 ---------------- */
+
+/* 排队让语音任务用在线 TTS 播一段文本（过热 AI 对比结论）。返回 true=已排队 */
+bool voice_ai_speak(const char *text)
+{
+    if (text == NULL || text[0] == '\0') return false;
+    if (!(web_monitor_wifi_connected() && web_monitor_ai_configured())) {
+        return false;
+    }
+    strncpy(s_speak_text, text, sizeof(s_speak_text) - 1);
+    s_speak_text[sizeof(s_speak_text) - 1] = '\0';
+    s_speak_pending = true;
+    return true;
+}
+
+/* 本地预置兜底报警播报：「温度异常，已断电」 */
+void voice_ai_play_local_alert(void)
+{
+    s_say_kind = 3;
+}
+
+/* 解锁后提示：「已解除锁定，是否上电？请说上电」，并开启“上电”口令监听 */
+void voice_ai_ask_power(void)
+{
+    s_await_power = true;
+    s_say_kind = 4;
+}
+
+void voice_ai_clear_await_power(void)
+{
+    s_await_power = false;
+}
+
+/* 网页/语音解除锁定接口（网页按钮调用） */
+void voice_ai_reset_guard(void)
+{
+    guard_reset();
+}
+
+bool voice_ai_guard_locked(void)
+{
+    return guard_locked();
 }

@@ -68,6 +68,7 @@
 #include "link_cmd.h"
 #include "audio/voice_ai.h"
 #include "audio/board_audio.h"
+#include "guard.h"
 
 #define BA_PA_PIN 57   /* NS4150B 使能脚，与 board_audio.c 的 BA_PA_GPIO 一致 */
 
@@ -723,7 +724,9 @@ static esp_err_t favicon_handler(httpd_req_t *req)
 /* 实时状态：配网页保存后靠它拿到设备新 IP */
 static esp_err_t api_status_get(httpd_req_t *req)
 {
-    char buf[640];
+    char buf[1280];
+    char gj[512];
+    guard_event_json(gj, sizeof(gj));
     /* th/fage：热成像是否在成像。th=1 表示最近 3 秒内收到过新帧；fage=距最近一帧的秒数（-1=从没收到） */
     int fage = -1;
     int th = 0;
@@ -735,19 +738,111 @@ static esp_err_t api_status_get(httpd_req_t *req)
              "{\"sta\":%d,\"ip\":\"%s\",\"ssid\":\"%s\",\"wifi\":%d,"
              "\"key\":%d,\"ai\":%d,\"host\":\"%s\",\"relay\":%d,\"motor\":%d,"
              "\"fps\":%.1f,\"tmax\":%d,\"tmin\":%d,\"fpa\":%lu,"
-             "\"w\":%d,\"h\":%d,\"dir\":%d,\"frames\":%lu,\"th\":%d,\"fage\":%d,\"sip\":\"%s\",\"vol\":%d,\"name\":\"%s\",\"useai\":%d}",
+             "\"w\":%d,\"h\":%d,\"dir\":%d,\"frames\":%lu,\"th\":%d,\"fage\":%d,\"sip\":\"%s\",\"vol\":%d,\"name\":\"%s\",\"useai\":%d,"
+             "\"locked\":%d,\"guard\":%s}",
              s_sta_connected ? 1 : 0, s_ip_str,
              s_has_config ? s_ssid : "",
              s_sta_connected ? 1 : 0, s_apikey[0] ? 1 : 0,
              (s_sta_connected && s_apikey[0]) ? 1 : 0,
-             s_aihost, s_relay_on ? 1 : 0, s_motor,
+             s_aihost, guard_relay_on() ? 1 : 0, s_motor,
              s_last_fps, (int)s_last_tmax, (int)s_last_tmin,
              (unsigned long)s_last_fpa, s_last_w, s_last_h, s_last_dir,
              (unsigned long)s_frames, th, fage, s_static_ip, voice_ai_volume_get(), s_name,
-             s_use_ai ? 1 : 0);
+             s_use_ai ? 1 : 0,
+             guard_locked() ? 1 : 0, gj);
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     httpd_resp_sendstr(req, buf);
+    return ESP_OK;
+}
+
+/* ---- 过热保护接口 ---- */
+static esp_err_t api_guard_get(httpd_req_t *req)
+{
+    char buf[640];
+    guard_event_json(buf, sizeof(buf));
+    httpd_resp_set_type(req, "application/json; charset=utf-8");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_sendstr(req, buf);
+    return ESP_OK;
+}
+
+/* POST /api/guard/reset：人工解除过热锁定 → 喇叭问「是否上电」 */
+static esp_err_t api_guard_reset_post(httpd_req_t *req)
+{
+    guard_reset();
+    httpd_resp_set_type(req, "application/json; charset=utf-8");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_sendstr(req, "{\"ok\":1,\"locked\":0,\"ask\":\"是否上电\"}");
+    return ESP_OK;
+}
+
+/* GET /api/guard/img?t=base|now：返回 TF/SPIFFS 里存的热像 PNG 快照 */
+static esp_err_t api_guard_img_get(httpd_req_t *req)
+{
+    char qs[48] = {0};
+    char t[12] = "now";
+    if (httpd_req_get_url_query_str(req, qs, sizeof(qs)) == ESP_OK) {
+        char v[12];
+        if (httpd_query_key_value(qs, "t", v, sizeof(v)) == ESP_OK) {
+            strncpy(t, v, sizeof(t) - 1);
+        }
+    }
+    const char *path = guard_img_path(strcmp(t, "base") == 0);
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return send_file(req, path, "image/png");
+}
+
+static int jint(const char *js, const char *key, int def)
+{
+    char pat[40];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(js, pat);
+    if (!p) return def;
+    p += strlen(pat);
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p != ':') return def;
+    p++;
+    while (*p == ' ' || *p == '\t') p++;
+    return atoi(p);
+}
+
+/* POST /api/guard/thr：{"tw":700,"tc":900,"wms":3000,"cn":2}
+ * tw/tc 单位 0.1℃（700=70.0℃），存 NVS 重启保持 */
+static esp_err_t api_guard_thr_post(httpd_req_t *req)
+{
+    char body[256];
+    int len = req->content_len;
+    if (len <= 0 || len >= (int)sizeof(body)) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad length");
+        return ESP_FAIL;
+    }
+    int got = 0;
+    while (got < len) {
+        int r = httpd_req_recv(req, body + got, len - got);
+        if (r == HTTPD_SOCK_ERR_TIMEOUT) continue;
+        if (r <= 0) return ESP_FAIL;
+        got += r;
+    }
+    body[got] = '\0';
+
+    int tw  = jint(body, "tw",  -1);
+    int tc  = jint(body, "tc",  -1);
+    int wms = jint(body, "wms", -1);
+    int cn  = jint(body, "cn",  -1);
+    if (tw < 0 || tc < 0 || wms < 0 || cn < 0) {
+        httpd_resp_set_type(req, "application/json; charset=utf-8");
+        httpd_resp_sendstr(req, "{\"ok\":0,\"err\":\"字段缺失\"}");
+        return ESP_OK;
+    }
+    guard_set_cfg(tw, tc, wms, cn);
+
+    int a, b, c, d;
+    guard_get_cfg(&a, &b, &c, &d);
+    char out[160];
+    snprintf(out, sizeof(out), "{\"ok\":1,\"tw\":%d,\"tc\":%d,\"wms\":%d,\"cn\":%d}", a, b, c, d);
+    httpd_resp_set_type(req, "application/json; charset=utf-8");
+    httpd_resp_sendstr(req, out);
     return ESP_OK;
 }
 
@@ -941,9 +1036,21 @@ static esp_err_t ws_handler(httpd_req_t *req)
     char *txt = (char *)buf;
 
     if (strstr(txt, "relay_on")) {
-        if (exec_cmd("relay_on", CMD_RELAY_ON, 0)) s_relay_on = true;
+        bool locked = guard_locked();
+        bool ok = locked ? false : guard_set_relay(true);
+        s_relay_on = guard_relay_on();
+        char ack[128];
+        snprintf(ack, sizeof(ack),
+                 "{\"evt\":\"ack\",\"cmd\":\"relay_on\",\"result\":%d,\"locked\":%d}",
+                 ok ? 0 : 1, locked ? 1 : 0);
+        ws_send_text(ack);
     } else if (strstr(txt, "relay_off")) {
-        if (exec_cmd("relay_off", CMD_RELAY_OFF, 0)) s_relay_on = false;
+        bool ok = guard_set_relay(false);
+        s_relay_on = guard_relay_on();
+        do_ack("relay_off", ok ? ESP_OK : ESP_FAIL, ok ? CMD_RESULT_OK : 1);
+    } else if (strstr(txt, "guard_reset")) {
+        guard_reset();
+        ws_send_text("{\"evt\":\"ack\",\"cmd\":\"guard_reset\",\"result\":0}");
     } else if (strstr(txt, "motor_fwd")) {
         if (exec_cmd("motor_fwd", CMD_MOTOR_FWD, 0)) s_motor = 1;
     } else if (strstr(txt, "motor_back")) {
@@ -1426,6 +1533,18 @@ static httpd_uri_t uri_api_bootplay = {
 static httpd_uri_t uri_api_useai = {
     .uri = "/api/useai", .method = HTTP_GET, .handler = api_useai_get, .user_ctx = NULL,
 };
+static httpd_uri_t uri_api_guard = {
+    .uri = "/api/guard", .method = HTTP_GET, .handler = api_guard_get, .user_ctx = NULL,
+};
+static httpd_uri_t uri_api_guard_reset = {
+    .uri = "/api/guard/reset", .method = HTTP_POST, .handler = api_guard_reset_post, .user_ctx = NULL,
+};
+static httpd_uri_t uri_api_guard_img = {
+    .uri = "/api/guard/img", .method = HTTP_GET, .handler = api_guard_img_get, .user_ctx = NULL,
+};
+static httpd_uri_t uri_api_guard_thr = {
+    .uri = "/api/guard/thr", .method = HTTP_POST, .handler = api_guard_thr_post, .user_ctx = NULL,
+};
 static httpd_uri_t uri_ws = {
     .uri = WS_URI, .method = HTTP_GET, .handler = ws_handler, .user_ctx = NULL,
     .is_websocket = true, .handle_ws_control_frames = true,
@@ -1556,7 +1675,7 @@ static void start_http(void)
     cfg.stack_size = 6144;
     cfg.lru_purge_enable = true;
     cfg.max_open_sockets = 7;      /* 多页面 + 状态轮询，别把连接数卡死 */
-    cfg.max_uri_handlers  = 32;    /* 默认 8；注册满了会静默失败，兜底路由最先被丢，宁大勿小 */
+    cfg.max_uri_handlers  = 40;    /* 默认 8；注册满了会静默失败，兜底路由最先被丢，宁大勿小 */
     cfg.recv_wait_timeout = 8;
     cfg.send_wait_timeout = 8;
 
@@ -1575,6 +1694,7 @@ static void start_http(void)
     &uri_api_tlstest, &uri_api_volume,
         &uri_api_bootwav_get, &uri_api_bootwav_post, &uri_api_bootplay,
         &uri_api_useai,
+        &uri_api_guard, &uri_api_guard_reset, &uri_api_guard_img, &uri_api_guard_thr,
         &uri_fallback,          /* 兜底必须放最后 */
     };
     for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); i++) {

@@ -21,6 +21,7 @@
 #include "uart_link.h"
 #include "audio/board_audio.h"
 #include "audio/voice_ai.h"
+#include "guard.h"
 
 static const char *TAG = "MAIN";
 
@@ -34,7 +35,8 @@ static void thermal_task(void *arg)
 
 /* 开机自检：先确认「ESP32 → STM32」这条命令链路到底通不通，再谈语音。
  * 关掉的话把这里改成 false。 */
-static const bool k_relay_boot_test = true;
+/* 过热保护器：开机不再自动做继电器测试动作（避免被测板被误上电） */
+static const bool k_relay_boot_test = false;
 
 static void relay_boot_test(void)
 {
@@ -104,6 +106,12 @@ void app_main(void)
 
     /* 监控网站（WiFi + HTTP/WebSocket） */
     ESP_ERROR_CHECK(web_monitor_start());
+
+    /* 过热保护：SPI SD 挂载（失败回退 SPIFFS）+ 阈值/锁定加载 + 后台任务 */
+    if (guard_init() != ESP_OK) {
+        ESP_LOGE(TAG, "过热保护初始化失败（保护功能不可用）");
+    }
+    guard_start();
 
     /* UART 链路初始化（thermal 内也会调 th_link_init，重复初始化幂等） */
     ESP_ERROR_CHECK(uart_link_init());
